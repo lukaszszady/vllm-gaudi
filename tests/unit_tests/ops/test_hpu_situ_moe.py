@@ -204,6 +204,86 @@ def test_bit_dequant_equals_the_reference_bit_for_bit_for_every_byte_and_valid_s
     assert torch.equal(situ.dequant_mxfp4_bits(packed, sc), situ.dequant_mxfp4(packed, sc, torch.bfloat16))
 
 
+def test_bit_dequant_uses_no_comparisons():
+    # int16 gt / ge / where fall back to the CPU on HPU (a host round trip per op): the bit assembly must avoid them
+    from torch.overrides import TorchFunctionMode
+
+    class Ops(TorchFunctionMode):
+
+        def __init__(self):
+            super().__init__()
+            self.names = set()
+
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            self.names.add(getattr(func, "__name__", str(func)))
+            return func(*args, **(kwargs or {}))
+
+    packed = torch.randint(0, 256, (2, 4, 16), dtype=torch.uint8)
+    scales = torch.randint(100, 140, (2, 4, 1), dtype=torch.uint8)
+    with Ops() as ops:
+        situ.dequant_mxfp4_bits(packed, scales)
+    forbidden = {"gt", "ge", "lt", "le", "eq", "ne", "where", "__gt__", "__ge__", "__lt__", "__le__", "__eq__"}
+    assert ops.names and not ops.names & forbidden, ops.names
+
+
+@pytest.mark.parametrize("tokens", [1, 3, 40])
+def test_compact_hits_equals_the_default_path_and_computes_only_hit_chunks(tokens):
+    experts, hidden, inter, k = 64, 16, 8, 2
+    w13, w2 = _toy_experts(61, experts, hidden, inter)
+    ids, weights = _route(tokens, experts, k, 62)
+    x = torch.randn(tokens, hidden, generator=torch.Generator().manual_seed(63))
+    requested = []
+
+    def get_w13(e):
+        requested.append(int(e.shape[0]))
+        return w13.index_select(0, e)
+
+    out = situ.situ_moe_experts(x, ids, weights, get_w13, lambda e: w2.index_select(0, e), experts, 0, BETA,
+                                LINEAR_BETA, expert_chunk=4, compact_hits=True)
+    hit = int(torch.unique(ids).numel())
+    assert sum(requested) == min(experts, -(-hit // 4) * 4) and all(n == 4 for n in requested)
+    torch.testing.assert_close(out, naive_reference(x, ids, weights, w13, w2, 0, BETA, LINEAR_BETA), rtol=1e-4,
+                               atol=1e-4)
+
+
+def test_compact_hits_with_no_local_hit_computes_nothing():
+    experts, hidden, inter = 8, 16, 8
+    w13, w2 = _toy_experts(64, experts, hidden, inter)
+    ids = torch.tensor([[0, 1], [2, 3]])  # all owned by other ranks (this rank: 8 .. 15)
+    x = torch.randn(2, hidden)
+    calls = []
+    out = situ.situ_moe_experts(x, ids, torch.rand(2, 2), lambda e: calls.append(1) or w13.index_select(0, e),
+                                lambda e: w2.index_select(0, e), experts, 8, BETA, LINEAR_BETA, compact_hits=True)
+    assert not calls and torch.equal(out, torch.zeros_like(x))
+
+
+def test_hit_sync_env_compacts_only_where_a_host_sync_is_allowed(monkeypatch):
+    import sys
+    import types
+    sync = [lambda: None]
+    stub = types.ModuleType("vllm_gaudi.extension.graph_state")
+    stub.lazy_step_hook = lambda: None
+    stub.device_sync_hook = lambda: sync[0]
+    for name, mod in (("vllm_gaudi", types.ModuleType("vllm_gaudi")),
+                      ("vllm_gaudi.extension", types.ModuleType("vllm_gaudi.extension")),
+                      ("vllm_gaudi.extension.graph_state", stub)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setenv("HPU_KIMI_SITU_HIT_SYNC", "1")
+    monkeypatch.delenv("HPU_KIMI_SITU_TIMING", raising=False)
+    seen = []
+    real = situ.situ_moe_mxfp4
+    monkeypatch.setattr(situ, "situ_moe_mxfp4",
+                        lambda *a, **kw: seen.append(kw.get("compact_hits", False)) or real(*a, **kw))
+    layer = _FakeLayer("situ")
+    ids, weights = _route(3, 4 * 3, 2, 65)
+    x = torch.randn(3, 64, generator=torch.Generator().manual_seed(66))
+    out = situ.maybe_situ_moe(layer, x, ids, weights, "exact")
+    sync[0] = None  # lazy mode under HPU graphs: no host sync, static path
+    ref = situ.maybe_situ_moe(layer, x, ids, weights, "exact")
+    assert seen == [True, False]
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+
+
 class _FakeLayer:
 
     def __init__(self, activation, beta=BETA, linear_beta=LINEAR_BETA, ep_rank=1, experts=4, hidden=64, inter=32):

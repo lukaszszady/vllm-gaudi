@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     HPU_KIMI_SITU_MARK_STEP: bool = True
     HPU_KIMI_SITU_DEQUANT: str = "lut"
     HPU_KIMI_SITU_TIMING: int = 0
+    HPU_KIMI_SITU_HIT_SYNC: bool = False
 
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
@@ -165,6 +166,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # outside the compiled region) and log the per-phase wall times (logger vllm.gaudi.situ). 0 = off.
     "HPU_KIMI_SITU_TIMING":
     lambda: int(os.environ.get("HPU_KIMI_SITU_TIMING", "0")),
+    # Exact SiTU experts: read the number of hit local experts on the host (one sync per call, eager, skipped under
+    # HPU graphs) and dequantize / compute only those (decode: ~3 of 56 experts instead of T * top-k).
+    "HPU_KIMI_SITU_HIT_SYNC":
+    lambda: os.environ.get("HPU_KIMI_SITU_HIT_SYNC", "0").strip().lower() in ("1", "true", "on"),
 }
 
 # end-env-vars-definition

@@ -125,6 +125,9 @@ def dequant_mxfp4_bits(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tens
     i.e. exponent field ``S - 1`` when ``m == 1`` and a (signed) zero otherwise. No table lookups (TPC gathers) and
     no int32 temporaries; equal to ``dequant_mxfp4_reference`` bit for bit for scale bytes 2 .. 252 (outside that
     range the result would leave the normal bf16 range; real checkpoints use scales around 2^-20 .. 2^8).
+
+    Only ``& | >> << * + -`` on int16, no comparisons / ``where``: int16 ``gt`` / ``ge`` have no HPU kernel and
+    fall back to the CPU (``aten::_to_cpu`` + copy back, ~0.1-0.2 s per call for a chunk of 8 Kimi-K3 experts).
     """
     *lead, rows, half = packed.shape
     groups = scales.shape[-1]
@@ -135,10 +138,9 @@ def dequant_mxfp4_bits(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tens
     s = scales.to(torch.int16).unsqueeze(-1)  # [..., rows, groups, 1]
     e = (nib >> 1) & 3
     m = nib & 1
-    normal = e > 0
-    exponent = torch.where(normal, e + s - 1, m * (s - 1))
-    bits = (exponent << 7) | ((m * normal) << 6)
-    bits = torch.where(nib >= 8, bits | -0x8000, bits)  # sign bit (0x8000 as int16)
+    normal = (e | (e >> 1)) & 1  # 1 for e > 0
+    exponent = normal * (e + s - 1) + (1 - normal) * m * (s - 1)
+    bits = (exponent << 7) | ((m * normal) << 6) | ((nib >> 3) * -0x8000)  # sign bit (0x8000 as int16)
     return bits.view(torch.bfloat16).reshape(*lead, rows, groups * MXFP4_BLOCK)
 
 
@@ -156,7 +158,8 @@ def situ_moe_experts(x: torch.Tensor,
                      gather_max_tokens: int | None = None,
                      step_hook: Callable[[], None] | None = None,
                      step_min_tokens: int = 0,
-                     phase_hook: Callable[[str], None] | None = None) -> torch.Tensor:
+                     phase_hook: Callable[[str], None] | None = None,
+                     compact_hits: bool = False) -> torch.Tensor:
     """Per-rank partial routed-expert output (before the cross-rank reduction), same contract as the fused op.
 
     x [T, H]; topk_ids / topk_weights [T, K] with GLOBAL expert ids; this rank owns the experts
@@ -170,6 +173,9 @@ def situ_moe_experts(x: torch.Tensor,
     the forward runs under HPU graphs (a mark_step would break the capture), see extension/graph_state.py.
     ``phase_hook(name)`` (diagnostics, see ``PhaseTimer``) runs at the end of every phase: "route", then per chunk
     "dequant_w13", "dequant_w2" and "experts".
+    ``compact_hits`` reads the number of hit local experts on the host (a device sync, data-dependent chunk count:
+    eager only, never under HPU graphs) and computes only those, padded to whole chunks with unhit experts
+    (weight 0). Decode with 3 tokens * top-k 16 hits ~3 of 56 local experts: 1 chunk instead of 6.
     """
     mark = phase_hook if phase_hook is not None else (lambda name: None)
     tokens, hidden = x.shape
@@ -181,7 +187,12 @@ def situ_moe_experts(x: torch.Tensor,
     gate_w.scatter_add_(1, safe, torch.where(in_range, topk_weights.float(), torch.zeros_like(topk_weights.float())))
 
     count = tokens * k
-    if count < num_local_experts and (gather_max_tokens is None or tokens <= gather_max_tokens):
+    if compact_hits:
+        hit = (gate_w > 0).float().sum(0)
+        n = int((hit > 0).sum().item())
+        n = min(num_local_experts, -(-n // expert_chunk) * expert_chunk)
+        ids = torch.sort(torch.topk(hit, n, sorted=False).indices).values
+    elif count < num_local_experts and (gather_max_tokens is None or tokens <= gather_max_tokens):
         # at most T * K distinct experts can be hit: dequantize and run only those (static count)
         hit = (gate_w > 0).float().sum(0)
         ids = torch.sort(torch.topk(hit, count, sorted=False).indices).values
@@ -288,13 +299,22 @@ def _timing_budget() -> int:
     return int(os.environ.get("HPU_KIMI_SITU_TIMING", "0"))
 
 
+def _hit_sync_enabled() -> bool:
+    """HPU_KIMI_SITU_HIT_SYNC=1: compute only the hit experts (``compact_hits``), one host sync per call (off)."""
+    return os.environ.get("HPU_KIMI_SITU_HIT_SYNC", "0").strip().lower() in ("1", "true", "on")
+
+
 @torch.compiler.disable
-def _timed_situ_moe_mxfp4(budget: int, *args, **kwargs) -> torch.Tensor:
-    """``situ_moe_mxfp4`` with per-phase device timings, run eagerly; logged via the vllm.gaudi.situ logger."""
+def _eager_situ_moe_mxfp4(budget: int, hit_sync: bool, *args, **kwargs) -> torch.Tensor:
+    """``situ_moe_mxfp4`` run eagerly with hit compaction and / or per-phase device timings (logged via the
+    vllm.gaudi.situ logger); both need host syncs, so both are skipped under HPU graphs."""
     global _timed_calls
     from vllm_gaudi.extension.graph_state import device_sync_hook
-    sync = device_sync_hook() if _timed_calls < budget else None
-    if sync is None:  # budget used up, or lazy mode under HPU graphs (no mark_step allowed)
+    sync = device_sync_hook()
+    if sync is None:  # lazy mode under HPU graphs: no host sync allowed
+        return situ_moe_mxfp4(*args, **kwargs)
+    kwargs["compact_hits"] = hit_sync
+    if _timed_calls >= budget:
         return situ_moe_mxfp4(*args, **kwargs)
     _timed_calls += 1
     timer = PhaseTimer(sync)
@@ -335,6 +355,7 @@ def maybe_situ_moe(layer, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights:
                   token_tile=token_tile,
                   step_hook=_lazy_step_hook())
     budget = _timing_budget()
-    if budget > 0:
-        return _timed_situ_moe_mxfp4(budget, *args, **kwargs)
+    hit_sync = _hit_sync_enabled()
+    if budget > 0 or hit_sync:
+        return _eager_situ_moe_mxfp4(budget, hit_sync, *args, **kwargs)
     return situ_moe_mxfp4(*args, **kwargs)
