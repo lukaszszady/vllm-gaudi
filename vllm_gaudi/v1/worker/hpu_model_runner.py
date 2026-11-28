@@ -4487,12 +4487,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         else:
             kv_blocks = flatten
         new = {req.req_id: kv_blocks(req.block_ids) for req in scheduler_output.scheduled_new_reqs if req.block_ids}
-        #TODO: Add support for preempted blocks
+        cached_reqs = scheduler_output.scheduled_cached_reqs
         cached = {
             req_id: kv_blocks(new_block_ids)
-            for req_id, new_block_ids in zip(scheduler_output.scheduled_cached_reqs.req_ids,
-                                             scheduler_output.scheduled_cached_reqs.new_block_ids) if new_block_ids
+            for req_id, new_block_ids in zip(cached_reqs.req_ids, cached_reqs.new_block_ids) if new_block_ids
         }
+        # A request resumed after a preemption comes with its complete new block list; the blocks it had
+        # before were returned to the pool when it was preempted. Drop them from the bookkeeping first,
+        # otherwise they stay counted as used until the request finishes and keep the used range (and
+        # with it the contiguous PA bucket) larger than needed.
+        resumed = [req_id for req_id in getattr(cached_reqs, "resumed_req_ids", ()) if req_id in cached]
+        if resumed:
+            self.defragmenter.update_state({}, resumed)
         self.defragmenter.update_state(new | cached, scheduler_output.finished_req_ids)
         self.defragmenter.defragment()
 
