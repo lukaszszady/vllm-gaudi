@@ -118,8 +118,9 @@ _GATED_NORM_KERNEL = _GATED_NORM_MODE in ("1", "decode", "prefill") and g4_custo
 _GATED_NORM_DECODE_MAX_TOKENS = 64
 # VLLM_GRANITE_GATED_NORM_CHECK=1: wherever the kernel is used, the reference formula is evaluated on the
 # same inputs as well and the elements that differ are counted in HPUMixer2RMSNormGated._check
-# ([elements that differ, elements that differ by more than 2%, rows with such an element]); the model
-# runner logs the sums with the dense state statistics. Slow, for verification runs only.
+# ([elements that differ, elements that differ by more than 2% or are NaN, rows with such an element, rows
+# with any differing element]); the model runner logs the sums with the dense state statistics. Slow, for
+# verification runs only.
 GATED_NORM_CHECK = os.environ.get("VLLM_GRANITE_GATED_NORM_CHECK", "0") == "1"
 
 
@@ -263,7 +264,7 @@ class HPUMixer2RMSNormGated(Mixer2RMSNormGated):
 
         self.variance_epsilon = eps
         self.use_rms_norm = use_rms_norm
-        self._check = torch.zeros(3, dtype=torch.int32)
+        self._check = torch.zeros(4, dtype=torch.int32)
         if self.use_rms_norm:
             # Register norm weight only if we're actually applying RMSNorm
             self.weight = nn.Parameter(torch.ones(self.per_rank_hidden_size))
@@ -295,10 +296,13 @@ class HPUMixer2RMSNormGated(Mixer2RMSNormGated):
             if GATED_NORM_CHECK:
                 ref = x * nn.functional.silu(gate.to(torch.float32))
                 ref = ref * torch.rsqrt(ref.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
-                ref = (self.weight * ref.to(input_dtype)).float()
-                diff = torch.nan_to_num((out.float() - ref).abs(), nan=0.0, posinf=0.0, neginf=0.0)
-                far = diff > 0.02 * ref.abs() + 1e-3
-                counts = torch.stack([(diff > 0).sum(), far.sum(), far.any(-1).sum()]).to(torch.int32)
+                ref = self.weight * ref.to(input_dtype)
+                # Compared as bf16 tensors: a float32 consumer would let the fuser drop the rounding of the
+                # reference, and every element would then differ by a fraction of an ulp.
+                ne = out != ref
+                diff = (out.float() - ref.float()).abs()
+                far = (diff > 0.02 * ref.float().abs() + 1e-3) | torch.isnan(diff)
+                counts = torch.stack([ne.sum(), far.sum(), far.any(-1).sum(), ne.any(-1).sum()]).to(torch.int32)
                 self._check = self._check + counts
             return out
         x = x * nn.functional.silu(gate.to(torch.float32))
