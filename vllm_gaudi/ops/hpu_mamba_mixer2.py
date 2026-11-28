@@ -285,8 +285,7 @@ class HPUMixer2RMSNormGated(Mixer2RMSNormGated):
         if (self.use_rms_norm and self.n_groups == 1 and self.tp_size == 1 and gate.shape == x.shape
                 and gate.dtype == x.dtype and _gated_norm_kernel_ok(x)):
             eps = torch.full((1, ), self.variance_epsilon, dtype=torch.float32, device=x.device)
-            out, _ = getattr(torch.ops.custom_op, _GATED_NORM_OP)(x, gate, self.weight, eps)
-            return out
+            return getattr(torch.ops.custom_op, _GATED_NORM_OP)(x, gate, self.weight, eps)
         x = x * nn.functional.silu(gate.to(torch.float32))
         if not self.use_rms_norm:
             return x.to(input_dtype)
