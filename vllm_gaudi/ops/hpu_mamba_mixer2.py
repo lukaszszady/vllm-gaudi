@@ -41,6 +41,7 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_gaudi.ops.granite_causal_conv1d import (
     granite_causal_conv1d_fn,
+    granite_causal_conv1d_fn_token_major,
     granite_causal_conv1d_update,
     granite_causal_conv1d_update_token_major,
 )
@@ -66,6 +67,14 @@ DENSE_STATE = os.environ.get("VLLM_MAMBA_DENSE_STATE", "0") == "1"
 # compared with the cache rows; mismatches are counted in HPUMambaMixer2._dense_mismatch.
 DENSE_CHECK = os.environ.get("VLLM_MAMBA_DENSE_CHECK", "0") == "1"
 _dense_state_mode = 0
+
+# Granite 4.0-H POC, prefill (VLLM_GRANITE_PREFILL_FAST=1, or "conv" / "scan" for one part only):
+#   conv  the causal conv1d runs in the (seqlen, dim) layout of the in_proj output, without the two
+#         physical transposes of the whole tensor around it
+#   scan  the chunk scan broadcasts the per-group B and C^T B terms over the heads inside the
+#         element-wise kernels instead of materializing them per head (see ssd_combined.py)
+# Both keep the arithmetic of the reference path.
+PREFILL_TOKEN_MAJOR_CONV = os.environ.get("VLLM_GRANITE_PREFILL_FAST", "0") in ("1", "conv")
 
 
 def set_dense_state_mode(mode: int) -> None:
@@ -600,7 +609,22 @@ class HPUMambaMixer2(MambaMixer2):
         has_decode = not attn_metadata.is_prompt
 
         # Process prefill requests
-        if has_prefill:
+        if has_prefill and PREFILL_TOKEN_MAJOR_CONV and not enable_prefix_caching \
+                and conv_state.shape[-1] == self.tped_conv_size:
+            assert padding_mask_flat is not None
+            dt = dt * padding_mask_flat
+            hidden_states_B_C = granite_causal_conv1d_fn_token_major(
+                hidden_states_B_C,
+                self._conv_weight_t,
+                self.conv1d.bias,
+                conv_state,
+                query_start_loc_p,
+                load_indices_tensor,
+                store_indices_tensor,
+                has_initial_state=has_initial_states_p,
+                activation=self.activation,
+            )
+        elif has_prefill:
             assert padding_mask_flat is not None
             x = hidden_states_B_C.transpose(0, 1)
             hidden_states_B_C = hidden_states_B_C * padding_mask_flat
@@ -623,6 +647,7 @@ class HPUMambaMixer2(MambaMixer2):
                 is_prompt=True,
             ).transpose(0, 1)
 
+        if has_prefill:
             hidden_states_B_C = hidden_states_B_C * padding_mask_flat
             hidden_states_p, B_p, C_p = self.split_hidden_states_B_C_fn(hidden_states_B_C)
 

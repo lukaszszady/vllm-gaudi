@@ -122,6 +122,56 @@ def granite_causal_conv1d_fn(
     return seq_out.squeeze(0).to(original_dtype)
 
 
+def granite_causal_conv1d_fn_token_major(
+    x: torch.Tensor,
+    weight_t: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    load_cache_indices: torch.Tensor,
+    store_cache_indices: torch.Tensor,
+    has_initial_state: torch.Tensor | None = None,
+    activation: str | None = "silu",
+) -> torch.Tensor:
+    """Prefill causal conv1d of one sequence in the (seqlen, dim) layout of the in_proj output.
+
+    Same arithmetic as granite_causal_conv1d_fn without prefix caching (fp32 taps in the same
+    order, then bias, cast, activation), but the sequence stays dim-contiguous: the caller does not
+    transpose the (seqlen, dim) tensor to (dim, seqlen) and back, which were two physical
+    transposes of the whole tensor per Mamba layer (2 x 69 MB for a 4096-token Granite 4.0-H prompt).
+
+    x: (seqlen, dim); weight_t: (width, dim) float32; conv_states: (num_slots, width - 1, dim).
+    Returns the (seqlen, dim) output.
+    """
+    activation = _normalize_activation(activation)
+    original_dtype = x.dtype
+    work_dtype = conv_states.dtype
+    x_work = x.to(work_dtype)
+    seqlen, dim = x_work.shape
+    width = weight_t.shape[0]
+    state_len = width - 1
+
+    zeros = torch.zeros(1, state_len, dim, device=x_work.device, dtype=work_dtype)
+    if has_initial_state is not None:
+        init_state = torch.where(has_initial_state, conv_states[load_cache_indices, -state_len:, :], zeros)
+    else:
+        init_state = zeros
+    seq_input = torch.cat([init_state.reshape(state_len, dim), x_work], dim=0)
+
+    # The state after the last real token (padding follows it); int32 index as in granite_causal_conv1d_fn.
+    end = query_start_loc.to(torch.int32)[-1]
+    idx = torch.arange(state_len, device=x_work.device, dtype=torch.int32) + end
+    conv_states[store_cache_indices, -state_len:, :] = seq_input.index_select(dim=0, index=idx)
+
+    out = seq_input[:seqlen] * weight_t[0]
+    for k in range(1, width):
+        out = out + seq_input[k:k + seqlen] * weight_t[k]
+    if bias is not None:
+        out = out + bias.float()
+    out = _apply_activation(out.to(work_dtype), activation)
+    return out.to(original_dtype)
+
+
 def granite_causal_conv1d_update(
     x: torch.Tensor,
     conv_state: torch.Tensor,

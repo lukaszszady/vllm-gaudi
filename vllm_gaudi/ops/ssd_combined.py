@@ -8,10 +8,18 @@
 
 # ruff: noqa: E501
 
+import os
+
 import torch
 
 from .pytorch_implementation import (new_chunk_cumsum, new_chunk_scan, new_chunk_state, new_ssd_bmm,
                                      new_ssd_state_passing)
+
+# Granite 4.0-H POC (VLLM_GRANITE_PREFILL_FAST=1 or "scan"): with one B/C group the per-head copies of
+# B (nchunks, chunk, nheads, dstate) and of C^T B (nchunks, nheads, chunk, chunk; 537 MB of float32 for
+# a 4096-token prompt) are not materialized; the element-wise kernels that consume them broadcast the
+# single group over the heads. Same values, same operations per element.
+BROADCAST_GROUPS = os.environ.get("VLLM_GRANITE_PREFILL_FAST", "0") in ("1", "scan")
 
 
 def is_int_pow_2(n):
@@ -90,8 +98,14 @@ def _mamba_chunk_scan_combined_fwd(
     dt_t = dt.transpose(0, 1)  # (nchunks, nheads, chunk_size)
     dA_cumsum_t = dA_cumsum.transpose(0, 1)  # (nchunks, nheads, chunk_size)
     x_chunked = x.view(nchunks, chunk_size, nheads, headdim)
-    B_expanded = B.view(nchunks, chunk_size, ngroups, 1, dstate).expand(-1, -1, -1, nheads_ngroups_ratio,
-                                                                        -1).reshape(nchunks, chunk_size, nheads, dstate)
+    broadcast_groups = BROADCAST_GROUPS and ngroups == 1
+    if broadcast_groups:
+        # (nchunks, chunk_size, 1, dstate): new_chunk_state multiplies it by a per-head scale.
+        B_expanded = B.view(nchunks, chunk_size, 1, dstate)
+    else:
+        B_expanded = B.view(nchunks, chunk_size, ngroups, 1,
+                            dstate).expand(-1, -1, -1, nheads_ngroups_ratio,
+                                           -1).reshape(nchunks, chunk_size, nheads, dstate)
 
     # 2. Compute the state for each intra-chunk
     # (right term of low-rank factorization of off-diagonal blocks; B terms)
@@ -130,6 +144,7 @@ def _mamba_chunk_scan_combined_fwd(
         D=D,
         z=z,
         initial_states=initial_states,
+        broadcast_groups=broadcast_groups,
     )
 
     return states

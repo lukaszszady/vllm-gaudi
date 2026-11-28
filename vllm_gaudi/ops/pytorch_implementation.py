@@ -79,7 +79,17 @@ def new_chunk_state(B_expanded, x_chunked, dt_t, dA_cumsum_t, states_in_fp32=Tru
     return state
 
 
-def new_chunk_scan(cb, x_chunked, dt_t, dA_cumsum_t, C, states, output, D=None, z=None, initial_states=None):
+def new_chunk_scan(cb,
+                   x_chunked,
+                   dt_t,
+                   dA_cumsum_t,
+                   C,
+                   states,
+                   output,
+                   D=None,
+                   z=None,
+                   initial_states=None,
+                   broadcast_groups=False):
     """
     Arguments:
         cb: Tensor - (nchunks, ngroups, chunk_size, chunk_size) - already causally masked
@@ -109,9 +119,12 @@ def new_chunk_scan(cb, x_chunked, dt_t, dA_cumsum_t, C, states, output, D=None, 
                                                                 dstate).reshape(nchunks, chunk_size, nheads,
                                                                                 dstate).transpose(1, 2))
 
-    cb = (cb.view(nchunks, ngroups, 1, chunk_size,
-                  chunk_size).expand(nchunks, ngroups, nheads_ngroups_ratio, chunk_size,
-                                     chunk_size).reshape(nchunks, nheads, chunk_size, chunk_size))
+    # With one group and broadcast_groups, cb stays (nchunks, 1, chunk_size, chunk_size) and broadcasts
+    # over the heads in the product with decay below instead of being copied per head first.
+    if not (broadcast_groups and ngroups == 1):
+        cb = (cb.view(nchunks, ngroups, 1, chunk_size,
+                      chunk_size).expand(nchunks, ngroups, nheads_ngroups_ratio, chunk_size,
+                                         chunk_size).reshape(nchunks, nheads, chunk_size, chunk_size))
     states = states.float()
     init = torch.zeros_like(states[:1]) if initial_states is None else initial_states.float()
     prev_states = torch.cat([init, states[:-1]], dim=0)
