@@ -3384,6 +3384,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self._dense_warm = True
             for mixer, _ in self._dense_mamba_mixers():
                 mixer._dense_mismatch = torch.zeros((), dtype=torch.int32, device=self.device)
+                if self._mamba_mixer_module.GATED_NORM_CHECK:
+                    mixer.norm._check = torch.zeros(3, dtype=torch.int32, device=self.device)
         row_slots, padded_bs = [], 0
         if num_decodes > 0:
             idx = self._decode_state_idx_cpu
@@ -3406,8 +3408,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self._dense_tracker.prune(self.requests.keys())
         check = self._mamba_mixer_module.DENSE_CHECK
         # The check run must report within a quick benchmark (a few thousand decode steps).
-        if steps % (500 if check else 5000) == 0:
+        norm_check = self._mamba_mixer_module.GATED_NORM_CHECK
+        if steps % (500 if check or norm_check else 5000) == 0:
             msg = f"Mamba dense state: decode steps refill/dense {stats[1]}/{stats[2]}, write-backs {stats[3]}"
+            if norm_check:
+                counts = torch.stack([m.norm._check for m, _ in self._dense_mamba_mixers()]).sum(0).tolist()
+                msg += (f"; gated norm kernel vs reference: {counts[0]} elements differ, {counts[1]} by more"
+                        f" than 2%, in {counts[2]} rows")
             if check:
                 bad = torch.stack([m._dense_mismatch for m, _ in self._dense_mamba_mixers()]).sum().item()
                 msg += f", MISMATCHING ROWS (dense vs cache) {bad}"

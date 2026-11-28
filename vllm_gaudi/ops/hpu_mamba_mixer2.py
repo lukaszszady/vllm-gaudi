@@ -116,6 +116,11 @@ _GATED_NORM_MODE = os.environ.get("VLLM_GRANITE_GATED_NORM_KERNEL", "0")
 _GATED_NORM_OP = "mamba2_gated_rmsnorm" + os.environ.get("VLLM_GRANITE_GATED_NORM_VARIANT", "_v1")
 _GATED_NORM_KERNEL = _GATED_NORM_MODE in ("1", "decode", "prefill") and g4_custom_ops.has(_GATED_NORM_OP)
 _GATED_NORM_DECODE_MAX_TOKENS = 64
+# VLLM_GRANITE_GATED_NORM_CHECK=1: wherever the kernel is used, the reference formula is evaluated on the
+# same inputs as well and the elements that differ are counted in HPUMixer2RMSNormGated._check
+# ([elements that differ, elements that differ by more than 2%, rows with such an element]); the model
+# runner logs the sums with the dense state statistics. Slow, for verification runs only.
+GATED_NORM_CHECK = os.environ.get("VLLM_GRANITE_GATED_NORM_CHECK", "0") == "1"
 
 
 # Granite 4.0-H POC, stage 2 (VLLM_MAMBA_DECODE_PREP_KERNEL=1, needs VLLM_MAMBA_SSM_Y_KERNEL=1): the decode
@@ -258,6 +263,7 @@ class HPUMixer2RMSNormGated(Mixer2RMSNormGated):
 
         self.variance_epsilon = eps
         self.use_rms_norm = use_rms_norm
+        self._check = torch.zeros(3, dtype=torch.int32)
         if self.use_rms_norm:
             # Register norm weight only if we're actually applying RMSNorm
             self.weight = nn.Parameter(torch.ones(self.per_rank_hidden_size))
@@ -285,7 +291,16 @@ class HPUMixer2RMSNormGated(Mixer2RMSNormGated):
         if (self.use_rms_norm and self.n_groups == 1 and self.tp_size == 1 and gate.shape == x.shape
                 and gate.dtype == x.dtype and _gated_norm_kernel_ok(x)):
             eps = torch.full((1, ), self.variance_epsilon, dtype=torch.float32, device=x.device)
-            return getattr(torch.ops.custom_op, _GATED_NORM_OP)(x, gate, self.weight, eps)
+            out = getattr(torch.ops.custom_op, _GATED_NORM_OP)(x, gate, self.weight, eps)
+            if GATED_NORM_CHECK:
+                ref = x * nn.functional.silu(gate.to(torch.float32))
+                ref = ref * torch.rsqrt(ref.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
+                ref = (self.weight * ref.to(input_dtype)).float()
+                diff = torch.nan_to_num((out.float() - ref).abs(), nan=0.0, posinf=0.0, neginf=0.0)
+                far = diff > 0.02 * ref.abs() + 1e-3
+                counts = torch.stack([(diff > 0).sum(), far.sum(), far.any(-1).sum()]).to(torch.int32)
+                self._check = self._check + counts
+            return out
         x = x * nn.functional.silu(gate.to(torch.float32))
         if not self.use_rms_norm:
             return x.to(input_dtype)
