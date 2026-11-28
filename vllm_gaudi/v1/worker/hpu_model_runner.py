@@ -4497,10 +4497,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # preempted (and again when it resumes, for schedulers that do not report preemptions), otherwise
         # they stay counted as used until the request finishes and keep the used range (and with it the
         # contiguous PA bucket) larger than needed.
-        dropped = set(getattr(scheduler_output, "preempted_req_ids", None) or ())
-        dropped.update(req_id for req_id in getattr(cached_reqs, "resumed_req_ids", ()) if req_id in cached)
-        if dropped:
-            self.defragmenter.update_state({}, sorted(dropped))
+        # Granite 4.0-H POC: behind VLLM_DEFRAG_HANDLE_PREEMPTION=1.
+        if os.environ.get("VLLM_DEFRAG_HANDLE_PREEMPTION", "0") == "1":
+            dropped = set(getattr(scheduler_output, "preempted_req_ids", None) or ())
+            dropped.update(req_id for req_id in getattr(cached_reqs, "resumed_req_ids", ()) if req_id in cached)
+            if dropped:
+                self.defragmenter.update_state({}, sorted(dropped))
         self.defragmenter.update_state(new | cached, scheduler_output.finished_req_ids)
         self.defragmenter.defragment()
 
