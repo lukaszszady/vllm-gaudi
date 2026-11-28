@@ -4492,13 +4492,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             req_id: kv_blocks(new_block_ids)
             for req_id, new_block_ids in zip(cached_reqs.req_ids, cached_reqs.new_block_ids) if new_block_ids
         }
-        # A request resumed after a preemption comes with its complete new block list; the blocks it had
-        # before were returned to the pool when it was preempted. Drop them from the bookkeeping first,
-        # otherwise they stay counted as used until the request finishes and keep the used range (and
-        # with it the contiguous PA bucket) larger than needed.
-        resumed = [req_id for req_id in getattr(cached_reqs, "resumed_req_ids", ()) if req_id in cached]
-        if resumed:
-            self.defragmenter.update_state({}, resumed)
+        # Preemption: the scheduler returns the blocks of a preempted request to the pool, and the request
+        # later resumes with a complete new block list. Drop its blocks from the bookkeeping when it is
+        # preempted (and again when it resumes, for schedulers that do not report preemptions), otherwise
+        # they stay counted as used until the request finishes and keep the used range (and with it the
+        # contiguous PA bucket) larger than needed.
+        dropped = set(getattr(scheduler_output, "preempted_req_ids", None) or ())
+        dropped.update(req_id for req_id in getattr(cached_reqs, "resumed_req_ids", ()) if req_id in cached)
+        if dropped:
+            self.defragmenter.update_state({}, sorted(dropped))
         self.defragmenter.update_state(new | cached, scheduler_output.finished_req_ids)
         self.defragmenter.defragment()
 
