@@ -104,6 +104,27 @@ if _SSM_Y_MODE != "0":
                 "on" if _SSM_Y_KERNEL else "OFF, the op library has no mamba2_ssm_step")
 
 
+# Granite 4.0-H POC, stage 2 (VLLM_GRANITE_GATED_NORM_KERNEL=1, or "decode" / "prefill" for one of the
+# two): the gated RMS norm of the mixer (x * silu(gate), RMS over the row, weight) runs in one TPC kernel,
+# custom_op::mamba2_gated_rmsnorm, instead of two fused kernels and a reduction (decode) or one fused
+# kernel limited by its silu (prefill). Same arithmetic; the sum of squares is accumulated in another
+# order, so a few elements per row can differ in the last bf16 bit.
+_GATED_NORM_MODE = os.environ.get("VLLM_GRANITE_GATED_NORM_KERNEL", "0")
+# Rounding of the last step (weight * bf16(y * rs)), see the kernel: "" as written in PyTorch (two
+# roundings), "_v1" / "_v2" one rounding of the float32 product, which is what the fused kernel of the
+# reference path computes.
+_GATED_NORM_OP = "mamba2_gated_rmsnorm" + os.environ.get("VLLM_GRANITE_GATED_NORM_VARIANT", "_v1")
+_GATED_NORM_KERNEL = _GATED_NORM_MODE in ("1", "decode", "prefill") and g4_custom_ops.has(_GATED_NORM_OP)
+_GATED_NORM_DECODE_MAX_TOKENS = 64
+
+
+def _gated_norm_kernel_ok(x: torch.Tensor) -> bool:
+    if not (_GATED_NORM_KERNEL and x.dim() == 2 and x.dtype == torch.bfloat16 and x.shape[1] % 512 == 0):
+        return False
+    decode = x.shape[0] <= _GATED_NORM_DECODE_MAX_TOKENS
+    return _GATED_NORM_MODE == "1" or (_GATED_NORM_MODE == "decode") == decode
+
+
 def _ssm_decode_update(
     ssm_state: torch.Tensor,
     x: torch.Tensor,
@@ -234,6 +255,11 @@ class HPUMixer2RMSNormGated(Mixer2RMSNormGated):
         #   3. The general case can be pretty complicated so we AllGather
         #      the input and then redundantly compute the RMSNorm.
         input_dtype = x.dtype
+        if (self.use_rms_norm and self.n_groups == 1 and self.tp_size == 1 and gate.shape == x.shape
+                and gate.dtype == x.dtype and _gated_norm_kernel_ok(x)):
+            eps = torch.full((1, ), self.variance_epsilon, dtype=torch.float32, device=x.device)
+            out, _ = getattr(torch.ops.custom_op, _GATED_NORM_OP)(x, gate, self.weight, eps)
+            return out
         x = x * nn.functional.silu(gate.to(torch.float32))
         if not self.use_rms_norm:
             return x.to(input_dtype)
