@@ -3413,8 +3413,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             msg = f"Mamba dense state: decode steps refill/dense {stats[1]}/{stats[2]}, write-backs {stats[3]}"
             if norm_check:
                 counts = torch.stack([m.norm._check for m, _ in self._dense_mamba_mixers()]).sum(0).tolist()
-                msg += (f"; gated norm kernel vs reference: {counts[0]} elements differ in {counts[3]} rows,"
-                        f" {counts[1]} by more than 2% or NaN in {counts[2]} rows")
+                # counts[0] and counts[3] (any difference) are not a measure of agreement: the fuser rounds
+                # the in-graph copy of the reference formula differently from the reference path itself.
+                msg += (f"; gated norm kernel vs in-graph reference: {counts[1]} elements differ by more than"
+                        f" 2% or are NaN, in {counts[2]} rows")
             if check:
                 bad = torch.stack([m._dense_mismatch for m, _ in self._dense_mamba_mixers()]).sum().item()
                 msg += f", MISMATCHING ROWS (dense vs cache) {bad}"

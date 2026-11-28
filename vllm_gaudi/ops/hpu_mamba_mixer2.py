@@ -119,8 +119,10 @@ _GATED_NORM_DECODE_MAX_TOKENS = 64
 # VLLM_GRANITE_GATED_NORM_CHECK=1: wherever the kernel is used, the reference formula is evaluated on the
 # same inputs as well and the elements that differ are counted in HPUMixer2RMSNormGated._check
 # ([elements that differ, elements that differ by more than 2% or are NaN, rows with such an element, rows
-# with any differing element]); the model runner logs the sums with the dense state statistics. Slow, for
-# verification runs only.
+# with any differing element]); the model runner logs the gross differences with the dense state statistics.
+# Only those are meaningful: the fuser rounds the in-graph copy of the reference formula differently from
+# the reference path (nearly every row differs in the last bit), so agreement at the ulp level has to come
+# from the micro-test (tools/test_gated_norm.py) and from the fused kernels' IR. Slow, verification only.
 GATED_NORM_CHECK = os.environ.get("VLLM_GRANITE_GATED_NORM_CHECK", "0") == "1"
 
 
