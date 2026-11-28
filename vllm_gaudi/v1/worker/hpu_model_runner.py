@@ -3404,9 +3404,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         steps = stats[1] + stats[2]
         if steps % 1000 == 0:
             self._dense_tracker.prune(self.requests.keys())
-        if steps % 5000 == 0:
+        check = self._mamba_mixer_module.DENSE_CHECK
+        # The check run must report within a quick benchmark (a few thousand decode steps).
+        if steps % (500 if check else 5000) == 0:
             msg = f"Mamba dense state: decode steps refill/dense {stats[1]}/{stats[2]}, write-backs {stats[3]}"
-            if self._mamba_mixer_module.DENSE_CHECK:
+            if check:
                 bad = torch.stack([m._dense_mismatch for m, _ in self._dense_mamba_mixers()]).sum().item()
                 msg += f", MISMATCHING ROWS (dense vs cache) {bad}"
             logger.info(msg)
