@@ -28,3 +28,13 @@ def load() -> bool:
 
 def has(name: str) -> bool:
     return load() and hasattr(torch.ops.custom_op, name)
+
+
+def deinterleave(t: torch.Tensor, block: int = 128) -> torch.Tensor:
+    """Reorders the last dim per `block` elements to [even elements | odd elements].
+
+    A bf16 TPC vector converts to two float32 vectors of its even and odd lanes, so the float32
+    operands of a bf16 kernel are stored in that order.
+    """
+    idx = torch.arange(t.shape[-1], device=t.device).view(-1, block)
+    return t.index_select(-1, torch.cat([idx[:, 0::2], idx[:, 1::2]], dim=1).flatten()).contiguous()

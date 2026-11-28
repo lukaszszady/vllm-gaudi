@@ -3,6 +3,8 @@
 import torch
 import torch.nn.functional as F
 
+from . import g4_custom_ops
+
 
 def new_chunk_cumsum(dt,
                      A,
@@ -89,7 +91,8 @@ def new_chunk_scan(cb,
                    D=None,
                    z=None,
                    initial_states=None,
-                   broadcast_groups=False):
+                   broadcast_groups=False,
+                   decay_kernel=False):
     """
     Arguments:
         cb: Tensor - (nchunks, ngroups, chunk_size, chunk_size) - already causally masked
@@ -136,8 +139,13 @@ def new_chunk_scan(cb,
     scale = torch.exp(dA_cumsum_t)
     acc = (C @ prev_states.to(mm_dtype).transpose(-1, -2)).float() * scale.unsqueeze(-1)
 
-    decay = torch.exp(torch.clamp(dA_cumsum_t.unsqueeze(-1) - dA_cumsum_t.unsqueeze(-2), -30.0, 30))
-    cb_scaled = (cb * decay * dt_t.unsqueeze(-2)).to(mm_dtype)
+    if decay_kernel:
+        # cb: (nchunks, 1, chunk_size, chunk_size) bf16, causally masked (see DECAY_KERNEL in ssd_combined.py).
+        cb_scaled = torch.ops.custom_op.mamba2_cb_decay(cb, g4_custom_ops.deinterleave(dA_cumsum_t),
+                                                        g4_custom_ops.deinterleave(dt_t))
+    else:
+        decay = torch.exp(torch.clamp(dA_cumsum_t.unsqueeze(-1) - dA_cumsum_t.unsqueeze(-2), -30.0, 30))
+        cb_scaled = (cb * decay * dt_t.unsqueeze(-2)).to(mm_dtype)
     acc = acc + (cb_scaled @ x_chunked).float()
     if D is not None:
         if D.dim() == 1:

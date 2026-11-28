@@ -123,28 +123,21 @@ _GATED_NORM_DECODE_MAX_TOKENS = 64
 # causal conv with silu, the conv state shift, softplus(dt + dt_bias) and exp(dt * A) in one pass over
 # the projection row; mamba2_ssm_step_x reads its outputs directly and also computes dt * x and the D
 # term. The reference path is a chain of ~8 small dependent TPC nodes around the SSM kernel.
-# VLLM_MAMBA_DECODE_PREP_VARIANT (0..7) selects which bf16 roundings of the PyTorch code the kernel
-# does (bit 1: conv sum before silu, 2: dt + dt_bias, 4: softplus), VLLM_MAMBA_DECODE_PREP_D=1 the D
-# term as one float32 multiply-add.
+# The kernels follow the arithmetic the graph compiler runs for the reference chain (measured with
+# granite4/tools/dbg_decode_prep.py): dt + dt_bias rounded to bf16, exp(dt * A) from the float32
+# softplus, dt * x from the softplus rounded to bf16, y + x * D as one float32 multiply-add
+# (VLLM_MAMBA_DECODE_PREP_D=0: two bf16 roundings as written in PyTorch). VLLM_MAMBA_DECODE_PREP_VARIANT
+# selects the silu of the conv sum (bits 0-1; 1 = bf16 exp and div, the ComplexGuid expansion of silu
+# for a bf16 tensor; 0 = float32 silu) and the conv sum (+4 = fused multiply-add chain).
 _PREP_MODE = os.environ.get("VLLM_MAMBA_DECODE_PREP_KERNEL", "0")
-_PREP_OP = "mamba2_decode_prep_v" + os.environ.get("VLLM_MAMBA_DECODE_PREP_VARIANT", "7")
-_PREP_STEP_OP = "mamba2_ssm_step_x" + ("1" if os.environ.get("VLLM_MAMBA_DECODE_PREP_D", "0") == "1" else "")
+_PREP_OP = "mamba2_decode_prep_v" + os.environ.get("VLLM_MAMBA_DECODE_PREP_VARIANT", "5")
+_PREP_STEP_OP = "mamba2_ssm_step_x" + ("" if os.environ.get("VLLM_MAMBA_DECODE_PREP_D", "1") == "0" else "1")
 _PREP_KERNEL = (_SSM_Y_KERNEL and _PREP_MODE == "1" and g4_custom_ops.has(_PREP_OP)
                 and g4_custom_ops.has(_PREP_STEP_OP))
 if _PREP_MODE != "0":
     logger.info("Mamba2 decode prep kernel (VLLM_MAMBA_DECODE_PREP_KERNEL=%s): %s", _PREP_MODE,
                 f"{_PREP_OP} + {_PREP_STEP_OP}" if _PREP_KERNEL else "OFF, needs VLLM_MAMBA_SSM_Y_KERNEL=1 "
                 "and an op library with the kernels")
-
-
-def _deinterleave(t: torch.Tensor, block: int) -> torch.Tensor:
-    """Reorders the last dim per `block` elements to [even elements | odd elements].
-
-    A bf16 TPC vector converts to two float32 vectors of its even and odd lanes, so float32
-    operands of a bf16 kernel are stored in that order.
-    """
-    idx = torch.arange(t.shape[-1], device=t.device).view(-1, block)
-    return t.index_select(-1, torch.cat([idx[:, 0::2], idx[:, 1::2]], dim=1).flatten()).contiguous()
 
 
 def _gated_norm_kernel_ok(x: torch.Tensor) -> bool:
@@ -591,9 +584,9 @@ class HPUMambaMixer2(MambaMixer2):
         if (_PREP_KERNEL and self.conv1d.bias is not None and self._conv_weight_t.shape[0] == 4
                 and self.A.shape[0] == 128 and self._conv_weight_t.shape[1] % 256 == 0):
             # float32 operands of mamba2_decode_prep in the lane order of the kernel.
-            self.register_buffer("_prep_weight", _deinterleave(self._conv_weight_t, 128), persistent=False)
-            self.register_buffer("_prep_bias", _deinterleave(self.conv1d.bias.float(), 128), persistent=False)
-            self.register_buffer("_prep_A", _deinterleave(self.A.float(), 128), persistent=False)
+            self.register_buffer("_prep_weight", g4_custom_ops.deinterleave(self._conv_weight_t, 128), persistent=False)
+            self.register_buffer("_prep_bias", g4_custom_ops.deinterleave(self.conv1d.bias.float(), 128), persistent=False)
+            self.register_buffer("_prep_A", g4_custom_ops.deinterleave(self.A.float(), 128), persistent=False)
             self._prep_ready = True
         self._dense_mismatch = torch.zeros((), dtype=torch.int32, device=self.conv_weights.device)
         if not isinstance(self.in_proj.quant_method, UnquantizedLinearMethod):
