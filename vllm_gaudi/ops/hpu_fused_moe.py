@@ -299,6 +299,90 @@ def _swigluoai_moe(
     return _unfused_swigluoai_moe(layer, x, topk_ids, topk_weights, alpha=alpha, beta=beta, limit=limit)
 
 
+# --- Dense decode MoE (Granite 4.0-H POC) -------------------------------------
+# torch.ops.hpu.mixture_of_experts starts its expert GEMMs only after the routing chain (softmax,
+# top-k and the ComplexGuid router stages, ~110 us per layer with the MME idle). With at most 32 tokens
+# and top-10 of 72 experts nearly every expert is hit anyway, so the op already reads all expert
+# weights; the dense path computes every expert for every token (same weight traffic, a few percent
+# more MME work) and applies the routing weights at the end, so the GEMMs do not wait for the routing.
+# VLLM_GRANITE_DENSE_MOE selects the formulation (see _dense_moe); empty = use the op.
+_DENSE_MOE = os.environ.get("VLLM_GRANITE_DENSE_MOE", "")
+_DENSE_MOE_MAX_TOKENS = int(os.environ.get("VLLM_GRANITE_DENSE_MOE_MAX_TOKENS", "32"))
+_DENSE_MOE_VARIANTS = ("flat_lin_dsum", "lin_lin_dsum", "flat_bmm_gather", "flat_flat")
+if _DENSE_MOE and _DENSE_MOE not in _DENSE_MOE_VARIANTS:
+    raise ValueError(f"VLLM_GRANITE_DENSE_MOE={_DENSE_MOE}: expected one of {_DENSE_MOE_VARIANTS}")
+
+
+def _dense_moe_prepare(layer) -> None:
+    """Views (and for flat_flat one permuted copy) of the expert weights used by _dense_moe."""
+    w13, w2 = layer.w13_weight.data, layer.w2_weight.data  # [E, 2I, H] (gate half first), [E, H, I]
+    e, i2, h = w13.shape
+    layer._dense_w13_flat = w13.view(e * i2, h)
+    layer._dense_w13_views = tuple(w13[k] for k in range(e))
+    layer._dense_w2_views = tuple(w2[k] for k in range(e))
+    # One [E*I -> H] linear layer: +E*H*I elements per MoE layer.
+    layer._dense_w2_perm = w2.permute(1, 0, 2).reshape(h, e * (i2 // 2)).contiguous() \
+        if _DENSE_MOE == "flat_flat" else None
+
+
+def _use_dense_moe(layer, x: torch.Tensor, activation) -> bool:
+    if not (_DENSE_MOE and activation == "silu" and x.shape[0] <= _DENSE_MOE_MAX_TOKENS
+            and layer.moe_config.dp_size == 1 and not layer.moe_config.is_sequence_parallel
+            and getattr(layer, "_dense_w13_flat", None) is not None):
+        return False
+    if layer._dense_w13_flat.device != layer.w13_weight.device:
+        # The views were taken before the weights moved to the device.
+        raise RuntimeError("dense MoE weight views are stale: built on "
+                           f"{layer._dense_w13_flat.device}, weights are on {layer.w13_weight.device}")
+    return True
+
+
+def _dense_moe(layer, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
+    """Routed experts (silu-gated MLPs, no bias) computed densely for a small token count.
+
+    x: [T, H]; topk_ids: [T, K] int64; topk_weights: [T, K] in x.dtype. Formulations, as measured for
+    one layer at T=32 (tools/bench_dense_moe.py; the op takes 551 us per block there):
+      flat_lin_dsum    one [H -> E*2I] linear on a view of the stacked weights, one linear per expert,
+                       fp32 accumulation with the routing weights (zero outside the top-k): -91 us.
+                       Expert outputs differ from the op by bf16 rounding of the first GEMM (94% of the
+                       elements are identical, same error against fp32).
+      lin_lin_dsum     both GEMMs per expert, i.e. the op without the router: -49 us, bit-identical to
+                       the op (fp32 accumulation in expert order like weighted_sum_reduction).
+      flat_bmm_gather  one linear, one batched GEMM, gather of the top-k rows + weighted sum: -71 us.
+      flat_flat        routing weights on the activations, then one [E*I -> H] linear on a permuted
+                       copy of the second weights (+17 GiB for the model): -97 us.
+    """
+    f = torch.nn.functional
+    w13, w2 = layer.w13_weight, layer.w2_weight
+    e, i2, h = w13.shape
+    i = i2 // 2
+    t = x.shape[0]
+    # [T, E] routing weights, zero outside the top-k (bf16 like the op's router weights).
+    dense_w = torch.zeros(t, e, dtype=topk_weights.dtype, device=x.device).scatter_(1, topk_ids, topk_weights)
+    dense_wf = dense_w.float()
+    if _DENSE_MOE == "lin_lin_dsum":
+        out = None
+        for k in range(e):
+            hk = f.linear(x, layer._dense_w13_views[k])
+            yk = f.linear(f.silu(hk[..., :i]) * hk[..., i:], layer._dense_w2_views[k]).float() * dense_wf[:, k:k + 1]
+            out = yk if out is None else out + yk
+        return out.to(x.dtype)
+    hh = f.linear(x, layer._dense_w13_flat).view(t, e, i2)
+    a_te = f.silu(hh[..., :i]) * hh[..., i:]  # [T, E, I]
+    if _DENSE_MOE == "flat_flat":
+        return f.linear((a_te * dense_w[:, :, None]).reshape(t, e * i), layer._dense_w2_perm)
+    if _DENSE_MOE == "flat_bmm_gather":
+        y = torch.bmm(a_te.transpose(0, 1), w2.transpose(1, 2))  # [E, T, H]
+        rows = (topk_ids * t + torch.arange(t, device=topk_ids.device, dtype=topk_ids.dtype)[:, None]).view(-1)
+        sel = y.reshape(e * t, h).index_select(0, rows).view(t, -1, h)
+        return (sel.float() * topk_weights.float()[:, :, None]).sum(1).to(x.dtype)
+    # flat_lin_dsum
+    out = f.linear(a_te[:, 0], layer._dense_w2_views[0]).float() * dense_wf[:, 0:1]
+    for k in range(1, e):
+        out = out + f.linear(a_te[:, k], layer._dense_w2_views[k]).float() * dense_wf[:, k:k + 1]
+    return out.to(x.dtype)
+
+
 def model_has_quant_config() -> bool:
     """Whether the active model runs with a MoE quantization config.
 
@@ -446,6 +530,8 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         # Build cache once AFTER weights/bias are set (BF16 + unquantized only)
         if cache_weight_lists and hasattr(layer.moe_op, "_cache_weight_lists"):
             layer.moe_op._cache_weight_lists()
+        if _DENSE_MOE and cache_weight_lists and not has_bias:
+            _dense_moe_prepare(layer)
 
     def apply_monolithic(
         self,
@@ -525,6 +611,8 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 beta=self.swiglu_beta,
                 limit=self.swiglu_limit,
             )
+        elif _use_dense_moe(layer, x, activation):
+            output = _dense_moe(layer, x, topk_ids, topk_weights)
         else:
             output = layer.moe_op(
                 x,

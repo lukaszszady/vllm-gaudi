@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import os
 from collections.abc import Iterable
 from functools import cached_property
 
@@ -6,7 +7,30 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.request import Request, RequestStatus
 
 
+# Granite 4.0-H POC: never give a prompt a partial prefill chunk when the rest of it fits into one step.
+_WHOLE_PROMPT_PREFILL = os.environ.get("VLLM_WHOLE_PROMPT_PREFILL", "0") == "1"
+
+
 class HPUAsyncScheduler(AsyncScheduler):
+
+    def _reserve_prefill_lookahead(self, request: Request, num_computed_tokens: int, num_new_tokens: int) -> int:
+        """HPU override (VLLM_WHOLE_PROMPT_PREFILL=1): keep prompts whole.
+
+        The step token budget is shared by decodes and prefills, so the last prompt admitted in a step
+        usually gets what is left of the budget and the rest of it becomes a second prefill pass in
+        the next step. On HPU every prefill pass of a Mamba model is a separate forward that reads all
+        weights (tens of ms even for a few tokens), and it delays every running decode. With this flag
+        a prompt (or the rest of one) that would fit into a fresh step is not split: it waits for the
+        next step instead. Prompts longer than a step are chunked as before.
+
+        Returning 0 makes the scheduler skip the request for this step (it stays first in line).
+        """
+        num_new_tokens = super()._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+        if _WHOLE_PROMPT_PREFILL and num_new_tokens > 0:
+            remaining = request.num_tokens - num_computed_tokens
+            if num_new_tokens < remaining <= self.max_num_scheduled_tokens - self.max_num_running_reqs:
+                return 0
+        return num_new_tokens
 
     def schedule(self, throttle_prefills: bool = False):
         """HPU override: fix stale cached-token accounting after preemption.

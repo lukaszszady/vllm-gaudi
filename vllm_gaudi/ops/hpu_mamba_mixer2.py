@@ -54,6 +54,28 @@ logger = init_logger()
 _FAST_DECODE = os.environ.get("VLLM_MAMBA_FAST_DECODE", "1") == "1"
 _PREFETCH_STATES = os.environ.get("VLLM_MAMBA_PREFETCH_STATES", "1") == "1"
 
+# Dense decode state (VLLM_MAMBA_DENSE_STATE=1, fast decode path only): the conv/SSM state rows of the
+# decode batch stay in per-layer [batch, ...] buffers between steps instead of being gathered from and
+# copied back to the state cache every step. The model runner sets the mode before each decode forward
+# (see vllm_gaudi/v1/worker/mamba_dense_state.py):
+#   0  read the cache through the slot indices and write it back
+#   1  read the cache through the slot indices, keep the new state rows dense (no write-back)
+#   2  read and write the dense buffers only
+DENSE_STATE = os.environ.get("VLLM_MAMBA_DENSE_STATE", "0") == "1"
+# With VLLM_MAMBA_DENSE_CHECK=1 the cache is still written every step and, in mode 2, the dense rows are
+# compared with the cache rows; mismatches are counted in HPUMambaMixer2._dense_mismatch.
+DENSE_CHECK = os.environ.get("VLLM_MAMBA_DENSE_CHECK", "0") == "1"
+_dense_state_mode = 0
+
+
+def set_dense_state_mode(mode: int) -> None:
+    global _dense_state_mode
+    _dense_state_mode = mode
+
+
+def dense_state_mode() -> int:
+    return _dense_state_mode if DENSE_STATE else 0
+
 
 def _load_ssm_kernel() -> bool:
     """Load custom_op::mamba2_ssm_state_update from VLLM_MAMBA_SSM_KERNEL_LIB, if set.
@@ -84,8 +106,11 @@ def _ssm_decode_update(
     load_indices: torch.Tensor,
     store_indices: torch.Tensor,
     state: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Single-token SSM state update for n_groups == 1; returns y (batch, nheads, head_dim).
+    store_to: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-token SSM state update for n_groups == 1; returns y (batch, nheads, head_dim) and the
+    new state rows (batch, nheads, head_dim, dstate). The new rows are written to store_to (the state
+    cache) at store_indices unless store_to is None.
 
     Bit-identical to the index_select + selective_state_update_ref + index_copy_ path: the same
     expanded dt/dt_bias/D math and the same einsum for y (a single (batch, nheads*head_dim, dstate)
@@ -114,8 +139,9 @@ def _ssm_decode_update(
         state = (state * dA + dx * B[:, None, None, :]).to(ssm_state.dtype)
     y = torch.einsum("bhdn,bhn->bhd", state, C[:, None, :].expand(-1, nheads, -1))
     y += (x * D[:, None].expand(-1, head_dim)).to(y.dtype)
-    ssm_state.index_copy_(0, store_indices.long(), state)
-    return y.to(x.dtype)
+    if store_to is not None:
+        store_to.index_copy_(0, store_indices.long(), state)
+    return y.to(x.dtype), state
 
 
 def _select_cache_group(t: torch.Tensor, group_idx: torch.Tensor) -> torch.Tensor:
@@ -369,6 +395,11 @@ class HPUMambaMixer2(MambaMixer2):
         self.tped_conv_size = self.conv_dim // self.tp_size
         self.tped_dt_size = self.num_heads // self.tp_size
 
+        # Dense decode state rows of the previous decode step (see DENSE_STATE above).
+        self._dense_conv: torch.Tensor | None = None
+        self._dense_ssm: torch.Tensor | None = None
+        self._dense_mismatch = torch.zeros((), dtype=torch.int32)
+
         self._split_weights_ready = False
         # True when in_proj is quantized (e.g. FP8 compressed-tensors);
         # the raw-weight split-GEMM path is invalid there, so forward()
@@ -471,6 +502,7 @@ class HPUMambaMixer2(MambaMixer2):
         # standard self.in_proj() path instead.
         # (width, dim) float32 taps for granite_causal_conv1d_update_token_major.
         self.register_buffer("_conv_weight_t", self.conv_weights.t().float().contiguous(), persistent=False)
+        self._dense_mismatch = torch.zeros((), dtype=torch.int32, device=self.conv_weights.device)
         if not isinstance(self.in_proj.quant_method, UnquantizedLinearMethod):
             self._quantized_in_proj = True
             self._split_weights_ready = True
@@ -507,6 +539,8 @@ class HPUMambaMixer2(MambaMixer2):
         conv_state, ssm_state = self.kv_cache[0], self.kv_cache[1]
         if not self._use_fast_decode(conv_state):
             return None
+        if dense_state_mode() == 2 and not DENSE_CHECK:
+            return None  # the state rows are already dense
         load = _select_cache_group(attn_metadata.load_indices_tensor, self.cache_group_idx)
         # The SSM kernel reads the state rows itself.
         init_ssm = None if _SSM_KERNEL else torch.index_select(ssm_state, 0, load.long())
@@ -629,7 +663,27 @@ class HPUMambaMixer2(MambaMixer2):
         # Process decode requests
         if has_decode and self._use_fast_decode(conv_state):
             init_conv, init_ssm = prefetched if prefetched is not None else (None, None)
-            hidden_states_B_C = granite_causal_conv1d_update_token_major(
+            mode = dense_state_mode()
+            store = mode == 0 or DENSE_CHECK
+            ssm_src, ssm_idx = ssm_state, load_indices_tensor
+            if mode == 2:
+                # Dense rows of the previous decode step: row b of the buffers is row b of the batch.
+                if DENSE_CHECK:
+                    # The cache is still written every step, so its rows must equal the dense rows
+                    # (padding rows share the last slot and are skipped).
+                    ref_conv = init_conv
+                    if ref_conv is None:
+                        ref_conv = conv_state.index_select(0, load_indices_tensor)
+                    ref_ssm = torch.index_select(ssm_state, 0, load_indices_tensor.long())
+                    real = load_indices_tensor != ssm_state.shape[0] - 1
+                    bad = ((ref_conv != self._dense_conv).flatten(1).any(1)
+                           | (ref_ssm != self._dense_ssm).flatten(1).any(1))
+                    self._dense_mismatch = self._dense_mismatch + (bad & real).sum().to(torch.int32)
+                init_conv = self._dense_conv
+                ssm_src = self._dense_ssm
+                ssm_idx = torch.arange(ssm_src.shape[0], device=ssm_src.device, dtype=load_indices_tensor.dtype)
+                init_ssm = None if _SSM_KERNEL else ssm_src
+            hidden_states_B_C, new_conv = granite_causal_conv1d_update_token_major(
                 hidden_states_B_C,
                 conv_state,
                 self._conv_weight_t,
@@ -638,10 +692,11 @@ class HPUMambaMixer2(MambaMixer2):
                 load_indices_tensor,
                 store_indices_tensor,
                 init_state=init_conv,
+                store=store,
             )
             hidden_states_d, B_d, C_d = self.split_hidden_states_B_C_fn(hidden_states_B_C)
-            y = _ssm_decode_update(
-                ssm_state,
+            y, new_ssm = _ssm_decode_update(
+                ssm_src,
                 hidden_states_d.view(-1, self.num_heads // self.tp_size, self.head_dim),
                 dt,
                 self.A,
@@ -649,10 +704,13 @@ class HPUMambaMixer2(MambaMixer2):
                 C_d,
                 self.D,
                 self.dt_bias,
-                load_indices_tensor,
+                ssm_idx,
                 store_indices_tensor,
                 state=init_ssm,
+                store_to=ssm_state if store else None,
             )
+            if mode:
+                self._dense_conv, self._dense_ssm = new_conv, new_ssm
             output.copy_(y.view(output.shape))
         elif has_decode:
             # 2. Convolution sequence transformation
