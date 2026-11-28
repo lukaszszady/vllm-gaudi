@@ -126,7 +126,15 @@ _GATED_NORM_OP_DECODE = "mamba2_gated_rmsnorm" + ("_v4" if _GATED_NORM_EXACT els
 _GATED_NORM_KERNEL = (_GATED_NORM_MODE in ("1", "decode", "prefill") and g4_custom_ops.has(_GATED_NORM_OP)
                       and g4_custom_ops.has(_GATED_NORM_OP_DECODE))
 _GATED_NORM_DECODE_MAX_TOKENS = 64
+# Verified ranges of "exact" (tools/dbg_gated_norm.py --repeat, 16 to 33 million elements per size): _v4
+# has no differing element for 2, 4, 8, 16, 24 and 32 tokens (a single row is reduced in another way by the
+# graph compiler: 14 of 8 million elements differ), _v3 none from 64 to 4096 tokens.
+_GATED_NORM_EXACT_DECODE_MIN = int(os.environ.get("VLLM_GRANITE_GATED_NORM_EXACT_DECODE_MIN", "2"))
 _GATED_NORM_EXACT_DECODE_MAX = int(os.environ.get("VLLM_GRANITE_GATED_NORM_EXACT_DECODE_MAX", "32"))
+# VLLM_GRANITE_GATED_NORM_RELAY=1 (experiment): the output of the kernel goes through an exact element-wise
+# node (maximum with itself) before out_proj, so that the GEMM is fed by a regular TPC node as in the
+# reference graph and not directly by a custom op.
+_GATED_NORM_RELAY = os.environ.get("VLLM_GRANITE_GATED_NORM_RELAY", "0") == "1"
 _GATED_NORM_EXACT_PREFILL_MIN = int(os.environ.get("VLLM_GRANITE_GATED_NORM_EXACT_PREFILL_MIN", "1024"))
 if _GATED_NORM_MODE != "0":
     logger.info("Mamba2 gated norm kernel (VLLM_GRANITE_GATED_NORM_KERNEL=%s): %s", _GATED_NORM_MODE,
@@ -172,8 +180,11 @@ def _gated_norm_op(x: torch.Tensor) -> str | None:
     if x.shape[0] <= _GATED_NORM_DECODE_MAX_TOKENS:
         if _GATED_NORM_MODE == "prefill":
             return None
-        if _GATED_NORM_EXACT and x.shape[0] > _GATED_NORM_EXACT_DECODE_MAX:
-            return None
+        if _GATED_NORM_EXACT:
+            if x.shape[0] > _GATED_NORM_EXACT_DECODE_MAX:
+                return None
+            if x.shape[0] < _GATED_NORM_EXACT_DECODE_MIN:
+                return None
         return _GATED_NORM_OP_DECODE
     if _GATED_NORM_MODE == "decode":
         return None
@@ -324,6 +335,8 @@ class HPUMixer2RMSNormGated(Mixer2RMSNormGated):
         if op_name is not None:
             eps = torch.full((1, ), self.variance_epsilon, dtype=torch.float32, device=x.device)
             out = getattr(torch.ops.custom_op, op_name)(x, gate, self.weight, eps)
+            if _GATED_NORM_RELAY:
+                out = torch.maximum(out, out)
             if GATED_NORM_CHECK:
                 ref = x * nn.functional.silu(gate.to(torch.float32))
                 ref = ref * torch.rsqrt(ref.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
