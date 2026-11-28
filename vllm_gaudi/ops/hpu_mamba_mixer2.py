@@ -4,6 +4,8 @@
 # Added by the IBM Team, 2024
 # Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/mamba/mamba_mixer2.py
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -40,6 +42,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm_gaudi.ops.granite_causal_conv1d import (
     granite_causal_conv1d_fn,
     granite_causal_conv1d_update,
+    granite_causal_conv1d_update_token_major,
 )
 from vllm_gaudi.ops.ssd_combined import hpu_mamba_chunk_scan_combined_varlen
 from vllm_gaudi.ops.ops_selector import get_selective_state_update_impl
@@ -47,6 +50,72 @@ from vllm_gaudi.extension.runtime import get_config
 from vllm_gaudi.extension.logger import logger as init_logger
 
 logger = init_logger()
+
+_FAST_DECODE = os.environ.get("VLLM_MAMBA_FAST_DECODE", "1") == "1"
+_PREFETCH_STATES = os.environ.get("VLLM_MAMBA_PREFETCH_STATES", "1") == "1"
+
+
+def _load_ssm_kernel() -> bool:
+    """Load custom_op::mamba2_ssm_state_update from VLLM_MAMBA_SSM_KERNEL_LIB, if set.
+
+    The op runs the mamba2_ssm_state_update_fwd_bf16 TPC kernel, which must be present in the
+    libtpc_kernels.so on GC_KERNEL_PATH.
+    """
+    lib = os.environ.get("VLLM_MAMBA_SSM_KERNEL_LIB", "")
+    if not lib:
+        return False
+    torch.ops.load_library(lib)
+    logger.info("Mamba2 decode uses custom_op::mamba2_ssm_state_update from %s", lib)
+    return True
+
+
+_SSM_KERNEL = _load_ssm_kernel()
+
+
+def _ssm_decode_update(
+    ssm_state: torch.Tensor,
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor,
+    dt_bias: torch.Tensor,
+    load_indices: torch.Tensor,
+    store_indices: torch.Tensor,
+    state: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-token SSM state update for n_groups == 1; returns y (batch, nheads, head_dim).
+
+    Bit-identical to the index_select + selective_state_update_ref + index_copy_ path: the same
+    expanded dt/dt_bias/D math and the same einsum for y (a single (batch, nheads*head_dim, dstate)
+    x (batch, dstate, 1) bmm is ~10x slower on the MME, and per-head softplus changes the fused
+    kernel's rounding). The only difference is that the state rows may be gathered by the caller
+    ahead of time, so the gather can overlap the in_proj GEMMs.
+
+    ssm_state: (num_slots, nheads, head_dim, dstate); x: (batch, nheads, head_dim);
+    dt: (batch, nheads); A (float32), D, dt_bias: (nheads,); B, C: (batch, dstate);
+    state: ssm_state rows of load_indices if the caller gathered them already.
+    """
+    nheads, head_dim = x.shape[1], x.shape[2]
+    dt = F.softplus(dt[:, :, None].expand(-1, -1, head_dim) + dt_bias[:, None].expand(-1, head_dim),
+                    threshold=20.0)
+    dA = torch.exp(dt * A[None, :, None]).unsqueeze(-1)
+    dx = (dt * x).unsqueeze(-1)
+    if _SSM_KERNEL and ssm_state.dtype == torch.bfloat16 and ssm_state.shape[-1] == 128 and head_dim % 4 == 0:
+        # One TPC pass reads the state rows through the slot indices and writes the updated
+        # rows, instead of a gather followed by a separate elementwise update.
+        state = torch.ops.custom_op.mamba2_ssm_state_update(ssm_state, load_indices.to(torch.int32),
+                                                           dA[:, :, 0, 0].contiguous(), dx.squeeze(-1),
+                                                           B.contiguous())
+    else:
+        if state is None:
+            state = torch.index_select(ssm_state, 0, load_indices.long())
+        state = (state * dA + dx * B[:, None, None, :]).to(ssm_state.dtype)
+    y = torch.einsum("bhdn,bhn->bhd", state, C[:, None, :].expand(-1, nheads, -1))
+    y += (x * D[:, None].expand(-1, head_dim)).to(y.dtype)
+    ssm_state.index_copy_(0, store_indices.long(), state)
+    return y.to(x.dtype)
 
 
 def _select_cache_group(t: torch.Tensor, group_idx: torch.Tensor) -> torch.Tensor:
@@ -323,6 +392,9 @@ class HPUMambaMixer2(MambaMixer2):
     ):
         hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
 
+        # Issued before in_proj so the TPC state gathers can overlap the MME GEMMs.
+        prefetched = self._gather_decode_states()
+
         if self._quantized_in_proj:
             # Quantized in_proj: run the standard quant-aware projection and
             # split its output. gate is the leading tped_intermediate_size
@@ -355,7 +427,7 @@ class HPUMambaMixer2(MambaMixer2):
         )
 
         # 3. conv + SSM on TPC — overlaps with GEMM 2 on MME
-        self.conv_ssm_forward(states_proj, ssm_output)
+        self.conv_ssm_forward(states_proj, ssm_output, prefetched)
 
         # 4. gated MLP (needs both gate from GEMM 2 and ssm_output)
         hidden_states_varlen = self.norm(ssm_output, gate)
@@ -397,6 +469,8 @@ class HPUMambaMixer2(MambaMixer2):
         # compressed-tensors) the stored weight is packed/scaled and must go
         # through the quant method's apply(); mark it so forward() uses the
         # standard self.in_proj() path instead.
+        # (width, dim) float32 taps for granite_causal_conv1d_update_token_major.
+        self.register_buffer("_conv_weight_t", self.conv_weights.t().float().contiguous(), persistent=False)
         if not isinstance(self.in_proj.quant_method, UnquantizedLinearMethod):
             self._quantized_in_proj = True
             self._split_weights_ready = True
@@ -420,10 +494,29 @@ class HPUMambaMixer2(MambaMixer2):
 
         self._split_weights_ready = True
 
+    def _use_fast_decode(self, conv_state: torch.Tensor) -> bool:
+        return _FAST_DECODE and self.n_groups // self.tp_size == 1 and conv_state.shape[-1] == self.tped_conv_size
+
+    def _gather_decode_states(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """conv/SSM state rows of the decode batch for the fast decode path, else None."""
+        if not _PREFETCH_STATES:
+            return None
+        attn_metadata = get_forward_context().attn_metadata
+        if attn_metadata is None or attn_metadata.is_prompt:
+            return None
+        conv_state, ssm_state = self.kv_cache[0], self.kv_cache[1]
+        if not self._use_fast_decode(conv_state):
+            return None
+        load = _select_cache_group(attn_metadata.load_indices_tensor, self.cache_group_idx)
+        # The SSM kernel reads the state rows itself.
+        init_ssm = None if _SSM_KERNEL else torch.index_select(ssm_state, 0, load.long())
+        return conv_state.index_select(0, load), init_ssm
+
     def conv_ssm_forward(
         self,
         states_proj: torch.Tensor,
         output: torch.Tensor,
+        prefetched: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         # states_proj contains [x, B, C, dt] (gate already split off).
         hidden_states_B_C, dt = torch.split(
@@ -534,7 +627,34 @@ class HPUMambaMixer2(MambaMixer2):
                 ssm_state[store_indices_tensor] = varlen_states[last_chunk_indices_p]
 
         # Process decode requests
-        if has_decode:
+        if has_decode and self._use_fast_decode(conv_state):
+            init_conv, init_ssm = prefetched if prefetched is not None else (None, None)
+            hidden_states_B_C = granite_causal_conv1d_update_token_major(
+                hidden_states_B_C,
+                conv_state,
+                self._conv_weight_t,
+                self.conv1d.bias,
+                self.activation,
+                load_indices_tensor,
+                store_indices_tensor,
+                init_state=init_conv,
+            )
+            hidden_states_d, B_d, C_d = self.split_hidden_states_B_C_fn(hidden_states_B_C)
+            y = _ssm_decode_update(
+                ssm_state,
+                hidden_states_d.view(-1, self.num_heads // self.tp_size, self.head_dim),
+                dt,
+                self.A,
+                B_d,
+                C_d,
+                self.D,
+                self.dt_bias,
+                load_indices_tensor,
+                store_indices_tensor,
+                state=init_ssm,
+            )
+            output.copy_(y.view(output.shape))
+        elif has_decode:
             # 2. Convolution sequence transformation
             hidden_states_B_C = granite_causal_conv1d_update(
                 hidden_states_B_C,

@@ -156,6 +156,39 @@ def granite_causal_conv1d_update(
     return reshape_spec.reshape_fn(result)
 
 
+def granite_causal_conv1d_update_token_major(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight_t: torch.Tensor,
+    bias: torch.Tensor | None,
+    activation: str | None,
+    load_cache_indices: torch.Tensor,
+    store_cache_indices: torch.Tensor,
+    init_state: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-token (decode) causal conv1d update in the (batch, width, dim) layout of conv_state.
+
+    Same arithmetic as granite_causal_conv1d_update (fp32 taps in the same order, then bias,
+    cast, activation), but the window stays dim-contiguous: no transposes or concat along dim,
+    and the cache is read/written with dim-0 index_select/index_copy_ instead of
+    gather_nd/scatter_nd.
+
+    x: (batch, dim); conv_state: (num_slots, width - 1, dim); weight_t: (width, dim) float32;
+    init_state: conv_state rows of load_cache_indices if the caller gathered them already.
+    """
+    if init_state is None:
+        init_state = conv_state.index_select(0, load_cache_indices)
+    seq_input = torch.cat([init_state, x.to(conv_state.dtype).unsqueeze(1)], dim=1)
+    out = seq_input[:, 0] * weight_t[0]
+    for k in range(1, weight_t.shape[0]):
+        out = out + seq_input[:, k] * weight_t[k]
+    if bias is not None:
+        out = out + bias.float()
+    conv_state.index_copy_(0, store_cache_indices, seq_input[:, 1:])
+    out = _apply_activation(out.to(seq_input.dtype), _normalize_activation(activation))
+    return out.to(x.dtype)
+
+
 def granite_causal_conv1d_fn_update(
     x: torch.Tensor,
     weight: torch.Tensor,
