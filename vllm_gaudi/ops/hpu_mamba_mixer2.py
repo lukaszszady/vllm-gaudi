@@ -586,7 +586,7 @@ class HPUMambaMixer2(MambaMixer2):
             self.register_buffer("_prep_weight", g4_custom_ops.deinterleave(self._conv_weight_t, 128), persistent=False)
             self.register_buffer("_prep_bias", g4_custom_ops.deinterleave(self.conv1d.bias.float(), 128), persistent=False)
             self.register_buffer("_prep_A", g4_custom_ops.deinterleave(self.A.float(), 128), persistent=False)
-            self.register_buffer("_prep_D", self.D.float().contiguous(), persistent=False)
+            self.register_buffer("_prep_D", g4_custom_ops.deinterleave(self.D.float(), 128), persistent=False)
             self._prep_ready = True
         self._dense_mismatch = torch.zeros((), dtype=torch.int32, device=self.conv_weights.device)
         if not isinstance(self.in_proj.quant_method, UnquantizedLinearMethod):
