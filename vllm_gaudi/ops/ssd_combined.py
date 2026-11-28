@@ -12,7 +12,6 @@ import os
 
 import torch
 
-from . import g4_custom_ops
 from .pytorch_implementation import (new_chunk_cumsum, new_chunk_scan, new_chunk_state, new_ssd_bmm,
                                      new_ssd_state_passing)
 
@@ -21,13 +20,6 @@ from .pytorch_implementation import (new_chunk_cumsum, new_chunk_scan, new_chunk
 # a 4096-token prompt) are not materialized; the element-wise kernels that consume them broadcast the
 # single group over the heads. Same values, same operations per element.
 BROADCAST_GROUPS = os.environ.get("VLLM_GRANITE_PREFILL_FAST", "0") in ("1", "scan")
-
-# Granite 4.0-H POC, stage 2 (VLLM_GRANITE_PREFILL_DECAY_KERNEL=1, needs the broadcast above): the scaled
-# C^T B of the chunk scan (C^T B * exp(cumsum difference) * dt, bf16) comes from the mamba2_cb_decay TPC
-# kernel, which evaluates exp only for the bf16 vectors on or below the diagonal; C^T B is causally
-# masked, so the rest is zero anyway. Same formula and rounding as the fused kernel it replaces.
-DECAY_KERNEL = (BROADCAST_GROUPS and os.environ.get("VLLM_GRANITE_PREFILL_DECAY_KERNEL", "0") == "1"
-                and g4_custom_ops.has("mamba2_cb_decay"))
 
 
 def is_int_pow_2(n):
@@ -132,10 +124,7 @@ def _mamba_chunk_scan_combined_fwd(
     states = states.view(states.shape[0], states.shape[1], -1, dstate)
 
     # 4. Compute batched matrix multiply for C_j^T B_i terms
-    decay_kernel = (DECAY_KERNEL and broadcast_groups and chunk_size % 128 == 0 and C.dtype == torch.bfloat16
-                    and dA_cumsum_t.dtype == torch.float32 and dt_t.dtype == torch.float32)
-    # The kernel reads the bf16 product directly; the float32 copy holds the same values.
-    CB = new_ssd_bmm(C, B, chunk_size, causal=True, output_dtype=None if decay_kernel else torch.float32)
+    CB = new_ssd_bmm(C, B, chunk_size, causal=True, output_dtype=torch.float32)
 
     # 5. Scan and compute the diagonal blocks, taking into
     #    account past causal states.
@@ -156,7 +145,6 @@ def _mamba_chunk_scan_combined_fwd(
         z=z,
         initial_states=initial_states,
         broadcast_groups=broadcast_groups,
-        decay_kernel=decay_kernel,
     )
 
     return states
