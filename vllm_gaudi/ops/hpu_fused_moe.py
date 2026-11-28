@@ -299,6 +299,13 @@ def _swigluoai_moe(
     return _unfused_swigluoai_moe(layer, x, topk_ids, topk_weights, alpha=alpha, beta=beta, limit=limit)
 
 
+# Granite 4.0-H POC: pick the top-k experts on the router logits and take the softmax of those k
+# logits, instead of softmax over all experts -> top-k -> renormalization. Mathematically the same
+# weights (softmax is monotonic and the renormalized top-k probabilities are the softmax of the top-k
+# logits), two TPC nodes less in the routing chain every MoE layer waits for.
+_MOE_TOPK_FIRST = os.environ.get("VLLM_GRANITE_MOE_TOPK_FIRST", "0") == "1"
+
+
 def model_has_quant_config() -> bool:
     """Whether the active model runs with a MoE quantization config.
 
@@ -461,7 +468,7 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         else:
             import torch.nn.functional as F
 
-            if self.model_type == "gpt_oss":
+            if self.model_type == "gpt_oss" or _MOE_TOPK_FIRST:
                 topk_weights, topk_ids = torch.topk(router_logits, layer.top_k, dim=-1)
                 topk_weights = F.softmax(topk_weights, dim=-1, dtype=torch.float32)
             else:
