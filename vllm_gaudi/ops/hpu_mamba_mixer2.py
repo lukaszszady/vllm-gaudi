@@ -45,6 +45,7 @@ from vllm_gaudi.ops.granite_causal_conv1d import (
     granite_causal_conv1d_update,
     granite_causal_conv1d_update_token_major,
 )
+from vllm_gaudi.ops import g4_custom_ops
 from vllm_gaudi.ops.ssd_combined import hpu_mamba_chunk_scan_combined_varlen
 from vllm_gaudi.ops.ops_selector import get_selective_state_update_impl
 from vllm_gaudi.extension.runtime import get_config
@@ -86,21 +87,21 @@ def dense_state_mode() -> int:
     return _dense_state_mode if DENSE_STATE else 0
 
 
-def _load_ssm_kernel() -> bool:
-    """Load custom_op::mamba2_ssm_state_update from VLLM_MAMBA_SSM_KERNEL_LIB, if set.
+# custom_op::mamba2_ssm_state_update runs the mamba2_ssm_state_update_fwd_bf16 TPC kernel (see g4_custom_ops).
+_SSM_KERNEL = g4_custom_ops.has("mamba2_ssm_state_update")
 
-    The op runs the mamba2_ssm_state_update_fwd_bf16 TPC kernel, which must be present in the
-    libtpc_kernels.so on GC_KERNEL_PATH.
-    """
-    lib = os.environ.get("VLLM_MAMBA_SSM_KERNEL_LIB", "")
-    if not lib:
-        return False
-    torch.ops.load_library(lib)
-    logger.info("Mamba2 decode uses custom_op::mamba2_ssm_state_update from %s", lib)
-    return True
-
-
-_SSM_KERNEL = _load_ssm_kernel()
+# Granite 4.0-H POC, stage 2 (VLLM_MAMBA_SSM_Y_KERNEL=1, or "fast"): the decode SSM step runs
+# custom_op::mamba2_ssm_step[_fast], which updates the state rows and contracts them with C in one pass
+# (no second read of the state by an einsum on the MME). The kernel needs the state transposed, dstate
+# before head_dim, so the SSM state cache of the layer is kept in that layout: the tensor keeps its
+# (slots, heads, head_dim, dstate) shape, but a slot holds (heads, dstate, head_dim) data. Prefill
+# transposes the state it loads and stores; the dense decode state and its write-back copy raw rows.
+# VLLM_MAMBA_SSM_KERNEL_LIB must point to a library with the op (custom_op/g4_ops*.so).
+_SSM_Y_MODE = os.environ.get("VLLM_MAMBA_SSM_Y_KERNEL", "0")
+_SSM_Y_KERNEL = _SSM_KERNEL and _SSM_Y_MODE in ("1", "fast") and g4_custom_ops.has("mamba2_ssm_step")
+if _SSM_Y_MODE != "0":
+    logger.info("Mamba2 decode SSM step with y in the kernel (VLLM_MAMBA_SSM_Y_KERNEL=%s): %s", _SSM_Y_MODE,
+                "on" if _SSM_Y_KERNEL else "OFF, the op library has no mamba2_ssm_step")
 
 
 def _ssm_decode_update(
@@ -116,6 +117,7 @@ def _ssm_decode_update(
     store_indices: torch.Tensor,
     state: torch.Tensor | None = None,
     store_to: torch.Tensor | None = None,
+    transposed: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-token SSM state update for n_groups == 1; returns y (batch, nheads, head_dim) and the
     new state rows (batch, nheads, head_dim, dstate). The new rows are written to store_to (the state
@@ -130,12 +132,26 @@ def _ssm_decode_update(
     ssm_state: (num_slots, nheads, head_dim, dstate); x: (batch, nheads, head_dim);
     dt: (batch, nheads); A (float32), D, dt_bias: (nheads,); B, C: (batch, dstate);
     state: ssm_state rows of load_indices if the caller gathered them already.
+    transposed: ssm_state slots hold (nheads, dstate, head_dim) data (see _SSM_Y_KERNEL); the returned
+    rows have the same layout. y then comes from the kernel (float32 sum rounded to bf16) instead of
+    the einsum, so it can differ from the einsum result in the last bf16 bit.
     """
     nheads, head_dim = x.shape[1], x.shape[2]
     dt = F.softplus(dt[:, :, None].expand(-1, -1, head_dim) + dt_bias[:, None].expand(-1, head_dim),
                     threshold=20.0)
     dA = torch.exp(dt * A[None, :, None]).unsqueeze(-1)
     dx = (dt * x).unsqueeze(-1)
+    if transposed:
+        dstate = B.shape[-1]
+        op = torch.ops.custom_op.mamba2_ssm_step_fast if _SSM_Y_MODE == "fast" else torch.ops.custom_op.mamba2_ssm_step
+        rows, y = op(ssm_state.view(ssm_state.shape[0], nheads, dstate // 2, 2 * head_dim),
+                     load_indices.to(torch.int32), dA[:, :, 0, 0].contiguous(), dx.squeeze(-1), B.contiguous(),
+                     C.contiguous())
+        state = rows.view(rows.shape[0], nheads, head_dim, dstate)
+        y += (x * D[:, None].expand(-1, head_dim)).to(y.dtype)
+        if store_to is not None:
+            store_to.index_copy_(0, store_indices.long(), state)
+        return y.to(x.dtype), state
     if _SSM_KERNEL and ssm_state.dtype == torch.bfloat16 and ssm_state.shape[-1] == 128 and head_dim % 4 == 0:
         # One TPC pass reads the state rows through the slot indices and writes the updated
         # rows, instead of a gather followed by a separate elementwise update.
@@ -538,6 +554,16 @@ class HPUMambaMixer2(MambaMixer2):
     def _use_fast_decode(self, conv_state: torch.Tensor) -> bool:
         return _FAST_DECODE and self.n_groups // self.tp_size == 1 and conv_state.shape[-1] == self.tped_conv_size
 
+    def _ssm_transposed(self, conv_state: torch.Tensor, ssm_state: torch.Tensor) -> bool:
+        """Whether the SSM state cache of this layer is kept transposed for mamba2_ssm_step (_SSM_Y_KERNEL).
+
+        Decided by static properties only, so prefill and decode always agree. The kernel handles
+        head_dim == 64 (one float32 vector) and dstate a multiple of 16 up to 128, bf16 state.
+        """
+        return (_SSM_Y_KERNEL and self._use_fast_decode(conv_state) and ssm_state.dtype == torch.bfloat16
+                and self.head_dim == 64 and ssm_state.shape[-1] % 16 == 0 and ssm_state.shape[-1] <= 128
+                and ssm_state.shape[-2] == self.head_dim)
+
     def _gather_decode_states(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """conv/SSM state rows of the decode batch for the fast decode path, else None."""
         if not _PREFETCH_STATES:
@@ -655,8 +681,13 @@ class HPUMambaMixer2(MambaMixer2):
             initial_states = None
             # A 0-dim tensor instead of a bool graph-breaks here, which splits
             # the prefill graph (see mamba_prep_initial_states).
+            ssm_t = self._ssm_transposed(conv_state, ssm_state)
             if attn_metadata.prep_initial_states:
                 initial_states = ssm_state[load_indices_tensor]
+                if ssm_t:
+                    initial_states = initial_states.view(initial_states.shape[0], initial_states.shape[1],
+                                                         initial_states.shape[3],
+                                                         initial_states.shape[2]).transpose(-1, -2)
 
             # NOTE: final output is an in-place update of out tensor
             varlen_states = hpu_mamba_chunk_scan_combined_varlen(
@@ -680,6 +711,9 @@ class HPUMambaMixer2(MambaMixer2):
             )
             output = output * padding_mask_flat.view(output.shape[0], 1)
 
+            if ssm_t:
+                # Slots hold (heads, dstate, head_dim) data in the (heads, head_dim, dstate) shape.
+                varlen_states = varlen_states.transpose(-1, -2).reshape(varlen_states.shape)
             if enable_prefix_caching:
                 ssm_state[mamba_chunks_to_block_mapping] = varlen_states
             else:
@@ -733,6 +767,7 @@ class HPUMambaMixer2(MambaMixer2):
                 store_indices_tensor,
                 state=init_ssm,
                 store_to=ssm_state if store else None,
+                transposed=self._ssm_transposed(conv_state, ssm_state),
             )
             if mode:
                 self._dense_conv, self._dense_ssm = new_conv, new_ssm
