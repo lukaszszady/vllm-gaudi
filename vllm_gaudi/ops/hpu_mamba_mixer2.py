@@ -107,15 +107,31 @@ if _SSM_Y_MODE != "0":
 # Granite 4.0-H POC, stage 2 (VLLM_GRANITE_GATED_NORM_KERNEL=1, or "decode" / "prefill" for one of the
 # two): the gated RMS norm of the mixer (x * silu(gate), RMS over the row, weight) runs in one TPC kernel,
 # custom_op::mamba2_gated_rmsnorm, instead of two fused kernels and a reduction (decode) or one fused
-# kernel limited by its silu (prefill). Same arithmetic; the sum of squares is accumulated in another
-# order, so a few elements per row can differ in the last bf16 bit.
+# kernel limited by its silu (prefill).
 _GATED_NORM_MODE = os.environ.get("VLLM_GRANITE_GATED_NORM_KERNEL", "0")
-# Rounding of the last step (weight * bf16(y * rs)), see the kernel: "" as written in PyTorch (two
-# roundings), "_v1" / "_v2" one rounding of the float32 product, which is what the fused kernel of the
-# reference path computes.
-_GATED_NORM_OP = "mamba2_gated_rmsnorm" + os.environ.get("VLLM_GRANITE_GATED_NORM_VARIANT", "_v1")
-_GATED_NORM_KERNEL = _GATED_NORM_MODE in ("1", "decode", "prefill") and g4_custom_ops.has(_GATED_NORM_OP)
+# VLLM_GRANITE_GATED_NORM_VARIANT selects the kernel:
+#   "exact"  bit-identical with the reference path: mamba2_gated_rmsnorm_v4 for decode batches and _v3 for
+#            prefill passes. The two sum the squares of a row in the order of the reference on their side
+#            (the reduce_mean kernel in decode, the fused kernel in prefill; the graph compiler picks one or
+#            the other by the size of the tensor). Sizes between the two verified ranges
+#            (VLLM_GRANITE_GATED_NORM_EXACT_DECODE_MAX, .._PREFILL_MIN) keep the reference path.
+#   "_v1"    (default, for comparison) the same rounding of the last step as the reference, weight * (y * rs)
+#            in float32 rounded once, but another order of the sum: about one element per hundred rows
+#            differs in the last bf16 bit, which changes a third of the gsm8k answers and lowered the mean
+#            accuracy by 0.3 pp. "" and "_v2" differ in the rounding of the last step as well.
+_GATED_NORM_VARIANT = os.environ.get("VLLM_GRANITE_GATED_NORM_VARIANT", "_v1")
+_GATED_NORM_EXACT = _GATED_NORM_VARIANT == "exact"
+_GATED_NORM_OP = "mamba2_gated_rmsnorm" + ("_v3" if _GATED_NORM_EXACT else _GATED_NORM_VARIANT)
+_GATED_NORM_OP_DECODE = "mamba2_gated_rmsnorm" + ("_v4" if _GATED_NORM_EXACT else _GATED_NORM_VARIANT)
+_GATED_NORM_KERNEL = (_GATED_NORM_MODE in ("1", "decode", "prefill") and g4_custom_ops.has(_GATED_NORM_OP)
+                      and g4_custom_ops.has(_GATED_NORM_OP_DECODE))
 _GATED_NORM_DECODE_MAX_TOKENS = 64
+_GATED_NORM_EXACT_DECODE_MAX = int(os.environ.get("VLLM_GRANITE_GATED_NORM_EXACT_DECODE_MAX", "32"))
+_GATED_NORM_EXACT_PREFILL_MIN = int(os.environ.get("VLLM_GRANITE_GATED_NORM_EXACT_PREFILL_MIN", "1024"))
+if _GATED_NORM_MODE != "0":
+    logger.info("Mamba2 gated norm kernel (VLLM_GRANITE_GATED_NORM_KERNEL=%s): %s", _GATED_NORM_MODE,
+                f"decode {_GATED_NORM_OP_DECODE}, prefill {_GATED_NORM_OP}" if _GATED_NORM_KERNEL else
+                "OFF, the op library has no such kernel")
 # VLLM_GRANITE_GATED_NORM_CHECK=1: wherever the kernel is used, the reference formula is evaluated on the
 # same inputs as well and the elements that differ are counted in HPUMixer2RMSNormGated._check
 # ([elements that differ, elements that differ by more than 2% or are NaN, rows with such an element, rows
@@ -148,16 +164,26 @@ if _PREP_MODE != "0":
                 "and an op library with the kernels")
 
 
-def _gated_norm_kernel_ok(x: torch.Tensor) -> bool:
+def _gated_norm_op(x: torch.Tensor) -> str | None:
+    """Name of the gated norm custom op for this input, None for the reference path (plain branches only:
+    the shape can be symbolic while the graph is traced)."""
     if not (_GATED_NORM_KERNEL and x.dim() == 2 and x.dtype == torch.bfloat16 and x.shape[1] % 512 == 0):
-        return False
-    if _GATED_NORM_MODE == "1":
-        return True
-    # A plain branch on the token count: under dynamo it may be symbolic, and comparing a symbolic
-    # boolean with a Python one is not supported.
+        return None
     if x.shape[0] <= _GATED_NORM_DECODE_MAX_TOKENS:
-        return _GATED_NORM_MODE == "decode"
-    return _GATED_NORM_MODE == "prefill"
+        if _GATED_NORM_MODE == "prefill":
+            return None
+        if _GATED_NORM_EXACT and x.shape[0] > _GATED_NORM_EXACT_DECODE_MAX:
+            return None
+        return _GATED_NORM_OP_DECODE
+    if _GATED_NORM_MODE == "decode":
+        return None
+    if _GATED_NORM_EXACT:
+        # mamba2_gated_rmsnorm_v3 has the row length of this model as a constant.
+        if x.shape[0] < _GATED_NORM_EXACT_PREFILL_MIN:
+            return None
+        if x.shape[1] != 8192:
+            return None
+    return _GATED_NORM_OP
 
 
 def _ssm_decode_update(
@@ -291,10 +317,13 @@ class HPUMixer2RMSNormGated(Mixer2RMSNormGated):
         #   3. The general case can be pretty complicated so we AllGather
         #      the input and then redundantly compute the RMSNorm.
         input_dtype = x.dtype
+        op_name = None
         if (self.use_rms_norm and self.n_groups == 1 and self.tp_size == 1 and gate.shape == x.shape
-                and gate.dtype == x.dtype and _gated_norm_kernel_ok(x)):
+                and gate.dtype == x.dtype):
+            op_name = _gated_norm_op(x)
+        if op_name is not None:
             eps = torch.full((1, ), self.variance_epsilon, dtype=torch.float32, device=x.device)
-            out = getattr(torch.ops.custom_op, _GATED_NORM_OP)(x, gate, self.weight, eps)
+            out = getattr(torch.ops.custom_op, op_name)(x, gate, self.weight, eps)
             if GATED_NORM_CHECK:
                 ref = x * nn.functional.silu(gate.to(torch.float32))
                 ref = ref * torch.rsqrt(ref.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
