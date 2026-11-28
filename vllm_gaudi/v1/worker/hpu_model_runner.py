@@ -1737,6 +1737,20 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.model_has_chunked_attention = False
         self.is_causal = False
 
+    def _make_defragmenter(self) -> OnlineDefragmenter:
+        """Defragmenter of the attention KV caches (contiguous paged attention).
+
+        In Mamba hybrids only the attention layers have token-addressed K/V caches. The state tensors of
+        the Mamba layers are indexed by blocks of other cache groups and must be neither swapped nor
+        counted: passing them made the swap graphs gather block_size state rows per block (the
+        warmup ran out of memory) and mixed block ids of different groups in the bookkeeping.
+        """
+        if self.num_mamba_like_layers > 0:
+            attn_caches = [cache for cache in self.kv_caches if isinstance(cache, tuple)]
+            if attn_caches:
+                return OnlineDefragmenter(attn_caches, self.attn_block_size)
+        return OnlineDefragmenter(self.kv_caches, self.block_size)
+
     def _resolve_block(self, block_id):
         if not getattr(self, 'defragmenter', None):
             return block_id
@@ -4460,10 +4474,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 and not warmup_mode):
             return
 
-        new = {req.req_id: flatten(req.block_ids) for req in scheduler_output.scheduled_new_reqs if req.block_ids}
+        if self.num_mamba_like_layers > 0:
+            # Only the blocks of the attention cache group are KV blocks (see _make_defragmenter).
+            attn_gid = self._get_attention_group_id_for_hybrid()
+
+            def kv_blocks(block_ids):
+                return list(block_ids[attn_gid])
+        else:
+            kv_blocks = flatten
+        new = {req.req_id: kv_blocks(req.block_ids) for req in scheduler_output.scheduled_new_reqs if req.block_ids}
         #TODO: Add support for preempted blocks
         cached = {
-            req_id: flatten(new_block_ids)
+            req_id: kv_blocks(new_block_ids)
             for req_id, new_block_ids in zip(scheduler_output.scheduled_cached_reqs.req_ids,
                                              scheduler_output.scheduled_cached_reqs.new_block_ids) if new_block_ids
         }
@@ -6557,7 +6579,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             )
 
         if not self.is_pooling_model:
-            self.defragmenter = OnlineDefragmenter(self.kv_caches, self.block_size)
+            self.defragmenter = self._make_defragmenter()
         # Profiling
         prompt_profile_cfg, decode_profile_cfg = self._read_profiling_cfg()
         if prompt_profile_cfg or decode_profile_cfg:
@@ -6681,7 +6703,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # reusing defragmenter used in warmup causes accuracy drops, which is why we re-create
         # and re-initialize it.
         if not self.is_pooling_model:
-            self.defragmenter = OnlineDefragmenter(self.kv_caches, self.block_size)
+            self.defragmenter = self._make_defragmenter()
 
     def shutdown_inc(self, suppress=suppress, finalize_calibration=finalize_calibration):
         global shutdown_inc_called
