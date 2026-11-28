@@ -121,8 +121,13 @@ _GATED_NORM_DECODE_MAX_TOKENS = 64
 def _gated_norm_kernel_ok(x: torch.Tensor) -> bool:
     if not (_GATED_NORM_KERNEL and x.dim() == 2 and x.dtype == torch.bfloat16 and x.shape[1] % 512 == 0):
         return False
-    decode = x.shape[0] <= _GATED_NORM_DECODE_MAX_TOKENS
-    return _GATED_NORM_MODE == "1" or (_GATED_NORM_MODE == "decode") == decode
+    if _GATED_NORM_MODE == "1":
+        return True
+    # A plain branch on the token count: under dynamo it may be symbolic, and comparing a symbolic
+    # boolean with a Python one is not supported.
+    if x.shape[0] <= _GATED_NORM_DECODE_MAX_TOKENS:
+        return _GATED_NORM_MODE == "decode"
+    return _GATED_NORM_MODE == "prefill"
 
 
 def _ssm_decode_update(
