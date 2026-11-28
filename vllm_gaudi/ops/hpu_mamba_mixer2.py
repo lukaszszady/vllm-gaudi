@@ -118,6 +118,35 @@ _GATED_NORM_KERNEL = _GATED_NORM_MODE in ("1", "decode", "prefill") and g4_custo
 _GATED_NORM_DECODE_MAX_TOKENS = 64
 
 
+# Granite 4.0-H POC, stage 2 (VLLM_MAMBA_DECODE_PREP_KERNEL=1, needs VLLM_MAMBA_SSM_Y_KERNEL=1): the decode
+# mixer between the in_proj GEMM and the gated norm is two TPC kernels. mamba2_decode_prep does the
+# causal conv with silu, the conv state shift, softplus(dt + dt_bias) and exp(dt * A) in one pass over
+# the projection row; mamba2_ssm_step_x reads its outputs directly and also computes dt * x and the D
+# term. The reference path is a chain of ~8 small dependent TPC nodes around the SSM kernel.
+# VLLM_MAMBA_DECODE_PREP_VARIANT (0..7) selects which bf16 roundings of the PyTorch code the kernel
+# does (bit 1: conv sum before silu, 2: dt + dt_bias, 4: softplus), VLLM_MAMBA_DECODE_PREP_D=1 the D
+# term as one float32 multiply-add.
+_PREP_MODE = os.environ.get("VLLM_MAMBA_DECODE_PREP_KERNEL", "0")
+_PREP_OP = "mamba2_decode_prep_v" + os.environ.get("VLLM_MAMBA_DECODE_PREP_VARIANT", "7")
+_PREP_STEP_OP = "mamba2_ssm_step_x" + ("1" if os.environ.get("VLLM_MAMBA_DECODE_PREP_D", "0") == "1" else "")
+_PREP_KERNEL = (_SSM_Y_KERNEL and _PREP_MODE == "1" and g4_custom_ops.has(_PREP_OP)
+                and g4_custom_ops.has(_PREP_STEP_OP))
+if _PREP_MODE != "0":
+    logger.info("Mamba2 decode prep kernel (VLLM_MAMBA_DECODE_PREP_KERNEL=%s): %s", _PREP_MODE,
+                f"{_PREP_OP} + {_PREP_STEP_OP}" if _PREP_KERNEL else "OFF, needs VLLM_MAMBA_SSM_Y_KERNEL=1 "
+                "and an op library with the kernels")
+
+
+def _deinterleave(t: torch.Tensor, block: int) -> torch.Tensor:
+    """Reorders the last dim per `block` elements to [even elements | odd elements].
+
+    A bf16 TPC vector converts to two float32 vectors of its even and odd lanes, so float32
+    operands of a bf16 kernel are stored in that order.
+    """
+    idx = torch.arange(t.shape[-1], device=t.device).view(-1, block)
+    return t.index_select(-1, torch.cat([idx[:, 0::2], idx[:, 1::2]], dim=1).flatten()).contiguous()
+
+
 def _gated_norm_kernel_ok(x: torch.Tensor) -> bool:
     if not (_GATED_NORM_KERNEL and x.dim() == 2 and x.dtype == torch.bfloat16 and x.shape[1] % 512 == 0):
         return False
@@ -558,6 +587,14 @@ class HPUMambaMixer2(MambaMixer2):
         # standard self.in_proj() path instead.
         # (width, dim) float32 taps for granite_causal_conv1d_update_token_major.
         self.register_buffer("_conv_weight_t", self.conv_weights.t().float().contiguous(), persistent=False)
+        self._prep_ready = False
+        if (_PREP_KERNEL and self.conv1d.bias is not None and self._conv_weight_t.shape[0] == 4
+                and self.A.shape[0] == 128 and self._conv_weight_t.shape[1] % 256 == 0):
+            # float32 operands of mamba2_decode_prep in the lane order of the kernel.
+            self.register_buffer("_prep_weight", _deinterleave(self._conv_weight_t, 128), persistent=False)
+            self.register_buffer("_prep_bias", _deinterleave(self.conv1d.bias.float(), 128), persistent=False)
+            self.register_buffer("_prep_A", _deinterleave(self.A.float(), 128), persistent=False)
+            self._prep_ready = True
         self._dense_mismatch = torch.zeros((), dtype=torch.int32, device=self.conv_weights.device)
         if not isinstance(self.in_proj.quant_method, UnquantizedLinearMethod):
             self._quantized_in_proj = True
@@ -594,6 +631,12 @@ class HPUMambaMixer2(MambaMixer2):
         return (_SSM_Y_KERNEL and self._use_fast_decode(conv_state) and ssm_state.dtype == torch.bfloat16
                 and self.head_dim == 64 and ssm_state.shape[-1] % 16 == 0 and ssm_state.shape[-1] <= 128
                 and ssm_state.shape[-2] == self.head_dim)
+
+    def _prep_kernel_ok(self, conv_state: torch.Tensor, ssm_state: torch.Tensor, states_proj: torch.Tensor) -> bool:
+        """Whether the decode step of this layer runs as mamba2_decode_prep + mamba2_ssm_step_x (_PREP_KERNEL)."""
+        return (getattr(self, "_prep_ready", False) and self._ssm_transposed(conv_state, ssm_state)
+                and ssm_state.shape[-1] == 128 and states_proj.dtype == torch.bfloat16
+                and conv_state.dtype == torch.bfloat16)
 
     def _gather_decode_states(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """conv/SSM state rows of the decode batch for the fast decode path, else None."""
@@ -773,33 +816,47 @@ class HPUMambaMixer2(MambaMixer2):
                 ssm_src = self._dense_ssm
                 ssm_idx = torch.arange(ssm_src.shape[0], device=ssm_src.device, dtype=load_indices_tensor.dtype)
                 init_ssm = None if _SSM_KERNEL else ssm_src
-            hidden_states_B_C, new_conv = granite_causal_conv1d_update_token_major(
-                hidden_states_B_C,
-                conv_state,
-                self._conv_weight_t,
-                self.conv1d.bias,
-                self.activation,
-                load_indices_tensor,
-                store_indices_tensor,
-                init_state=init_conv,
-                store=store,
-            )
-            hidden_states_d, B_d, C_d = self.split_hidden_states_B_C_fn(hidden_states_B_C)
-            y, new_ssm = _ssm_decode_update(
-                ssm_src,
-                hidden_states_d.view(-1, self.num_heads // self.tp_size, self.head_dim),
-                dt,
-                self.A,
-                B_d,
-                C_d,
-                self.D,
-                self.dt_bias,
-                ssm_idx,
-                store_indices_tensor,
-                state=init_ssm,
-                store_to=ssm_state if store else None,
-                transposed=self._ssm_transposed(conv_state, ssm_state),
-            )
+            if self._prep_kernel_ok(conv_state, ssm_state, states_proj):
+                if init_conv is None:
+                    init_conv = conv_state.index_select(0, load_indices_tensor)
+                new_conv, xbc, dt_a = getattr(torch.ops.custom_op, _PREP_OP)(
+                    states_proj, init_conv, self._prep_weight, self._prep_bias, self.dt_bias, self._prep_A)
+                nheads, dstate = self.num_heads // self.tp_size, ssm_state.shape[-1]
+                rows, y = getattr(torch.ops.custom_op, _PREP_STEP_OP)(
+                    ssm_src.view(ssm_src.shape[0], nheads, dstate // 2, 2 * self.head_dim),
+                    ssm_idx.to(torch.int32), dt_a, xbc, self.D)
+                new_ssm = rows.view(rows.shape[0], nheads, self.head_dim, dstate)
+                if store:
+                    conv_state.index_copy_(0, store_indices_tensor, new_conv)
+                    ssm_state.index_copy_(0, store_indices_tensor.long(), new_ssm)
+            else:
+                hidden_states_B_C, new_conv = granite_causal_conv1d_update_token_major(
+                    hidden_states_B_C,
+                    conv_state,
+                    self._conv_weight_t,
+                    self.conv1d.bias,
+                    self.activation,
+                    load_indices_tensor,
+                    store_indices_tensor,
+                    init_state=init_conv,
+                    store=store,
+                )
+                hidden_states_d, B_d, C_d = self.split_hidden_states_B_C_fn(hidden_states_B_C)
+                y, new_ssm = _ssm_decode_update(
+                    ssm_src,
+                    hidden_states_d.view(-1, self.num_heads // self.tp_size, self.head_dim),
+                    dt,
+                    self.A,
+                    B_d,
+                    C_d,
+                    self.D,
+                    self.dt_bias,
+                    ssm_idx,
+                    store_indices_tensor,
+                    state=init_ssm,
+                    store_to=ssm_state if store else None,
+                    transposed=self._ssm_transposed(conv_state, ssm_state),
+                )
             if mode:
                 self._dense_conv, self._dense_ssm = new_conv, new_ssm
             output.copy_(y.view(output.shape))
