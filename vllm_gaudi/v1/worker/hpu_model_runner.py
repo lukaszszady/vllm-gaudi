@@ -1746,7 +1746,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         warmup ran out of memory) and mixed block ids of different groups in the bookkeeping.
         """
         if self.num_mamba_like_layers > 0:
-            attn_caches = [cache for cache in self.kv_caches if isinstance(cache, tuple)]
+            # Attention layers hold (key, value, key scales, value scales); Mamba layers hold their
+            # state tensors (conv, ssm), also as a tuple.
+            attn_caches = [cache for cache in self.kv_caches if isinstance(cache, tuple) and len(cache) == 4]
             if attn_caches:
                 return OnlineDefragmenter(attn_caches, self.attn_block_size)
         return OnlineDefragmenter(self.kv_caches, self.block_size)
