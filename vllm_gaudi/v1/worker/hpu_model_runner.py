@@ -5279,6 +5279,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     htorch.core.mark_step()
                 if not disable_mark_scales_as_const:
                     htcore.hpu_initialize(self.model, mark_only_scales_as_const=True)
+                # Granite 4.0-H POC, FP8 (VLLM_GRANITE_FP8_MOE_STACKED): MoE ops with a handful of graph
+                # inputs instead of 5 * E + 1, see granite_fp8_moe.py.
+                from vllm_gaudi.ops import granite_fp8_moe
+                if granite_fp8_moe.ENABLED and config.quantize and not is_fake_hpu():
+                    granite_fp8_moe.install(self.model)
+                    htorch.core.mark_step()
             self.inc_initialized_successfully = True
             self.model_memory_usage = m_inc.consumed_device_memory
             logger.info("Preparing model with INC took %.4f GB", self.model_memory_usage / float(2**30))
