@@ -3386,6 +3386,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 mixer._dense_mismatch = torch.zeros((), dtype=torch.int32, device=self.device)
                 if self._mamba_mixer_module.GATED_NORM_CHECK:
                     mixer.norm._check = torch.zeros(4, dtype=torch.int32, device=self.device)
+                if self._mamba_mixer_module.FP8_PROJ_MEASURE:
+                    mixer._proj_amax = torch.zeros(2, dtype=torch.float32, device=self.device)
         row_slots, padded_bs = [], 0
         if num_decodes > 0:
             idx = self._decode_state_idx_cpu
@@ -3409,6 +3411,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         check = self._mamba_mixer_module.DENSE_CHECK
         # The check run must report within a quick benchmark (a few thousand decode steps).
         norm_check = self._mamba_mixer_module.GATED_NORM_CHECK
+        proj_measure = self._mamba_mixer_module.FP8_PROJ_MEASURE
+        if proj_measure and steps % 500 == 0:
+            # FP8 Mamba projections, measure mode: input ranges of in_proj / out_proj per layer so far.
+            amax = torch.stack([m._proj_amax for m, _ in self._dense_mamba_mixers()]).cpu().tolist()
+            ranges = {m.prefix: {"in": a[0], "out": a[1]} for (m, _), a in zip(self._dense_mamba_mixers(), amax)}
+            import json
+            with open(self._mamba_mixer_module.FP8_PROJ_OUT, "w") as f:
+                json.dump(ranges, f, indent=1)
+            logger.info("FP8 Mamba projections: input ranges after %d decode steps written to %s (in %.1f..%.1f, out %.1f..%.1f)",
+                        steps, self._mamba_mixer_module.FP8_PROJ_OUT, min(a[0] for a in amax), max(a[0] for a in amax),
+                        min(a[1] for a in amax), max(a[1] for a in amax))
         if steps % (500 if check or norm_check else 5000) == 0:
             msg = f"Mamba dense state: decode steps refill/dense {stats[1]}/{stats[2]}, write-backs {stats[3]}"
             if norm_check:

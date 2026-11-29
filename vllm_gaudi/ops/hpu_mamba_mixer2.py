@@ -54,6 +54,37 @@ from vllm_gaudi.extension.logger import logger as init_logger
 logger = init_logger()
 
 _FAST_DECODE = os.environ.get("VLLM_MAMBA_FAST_DECODE", "1") == "1"
+
+# Granite 4.0-H POC, FP8 (VLLM_GRANITE_FP8_MAMBA_PROJ): in_proj (its two GEMMs) and out_proj of the mixer as FP8
+# GEMMs. The stock quantization config keeps the whole mixer in bf16 (blocklist "mamba"); its projections
+# are 137 + 67 MB of weights per layer and decode step, read at the memory limit (48 + 25 us of a 160 us
+# mixer). INC cannot patch them here: this mixer calls F.linear on slices of the in_proj weight, not the
+# module. So the weights are cast once after loading and the inputs with a static scale in the graph, the
+# way INC's patched linears do it (HW-aligned power-of-two scales as CPU tensors for runtime scale patching).
+#   measure   record the largest |input| of both projections per layer; the model runner writes them to
+#             VLLM_GRANITE_FP8_MAMBA_PROJ_OUT every 500 decode steps
+#   <file>    quantize with the input ranges of that file (weights: their own maxabs)
+_FP8_PROJ = os.environ.get("VLLM_GRANITE_FP8_MAMBA_PROJ", "")
+FP8_PROJ_MEASURE = _FP8_PROJ == "measure"
+FP8_PROJ_OUT = os.environ.get("VLLM_GRANITE_FP8_MAMBA_PROJ_OUT", "/tmp/mamba_proj_amax.json")
+_FP8_PROJ_FILE = "" if _FP8_PROJ in ("", "0", "measure") else _FP8_PROJ
+_FP8_PROJ_RANGES: dict | None = None
+_FP8_MAX = 448.0  # largest float8_e4m3fn value on Gaudi3
+
+
+def _fp8_pow2_scale(maxabs: float, backoff: float) -> float:
+    """INC's maxabs_hw: the smallest power of two that maps maxabs into backoff * the fp8 range."""
+    import math
+    return 2.0**math.ceil(math.log2(max(maxabs, 1e-12) / (_FP8_MAX * backoff)))
+
+
+def _fp8_proj_ranges() -> dict:
+    global _FP8_PROJ_RANGES
+    if _FP8_PROJ_RANGES is None:
+        import json
+        with open(_FP8_PROJ_FILE) as f:
+            _FP8_PROJ_RANGES = json.load(f)
+    return _FP8_PROJ_RANGES
 _PREFETCH_STATES = os.environ.get("VLLM_MAMBA_PREFETCH_STATES", "1") == "1"
 
 # Dense decode state (VLLM_MAMBA_DENSE_STATE=1, fast decode path only): the conv/SSM state rows of the
@@ -540,6 +571,10 @@ class HPUMambaMixer2(MambaMixer2):
         self._dense_ssm: torch.Tensor | None = None
         self._dense_mismatch = torch.zeros((), dtype=torch.int32)
 
+        # FP8 projections (VLLM_GRANITE_FP8_MAMBA_PROJ): set up in _init_split_weights.
+        self._fp8_proj = False
+        self._proj_amax = torch.zeros(2)  # measure mode: largest |input| of in_proj and of out_proj
+
         self._split_weights_ready = False
         # True when in_proj is quantized (e.g. FP8 compressed-tensors);
         # the raw-weight split-GEMM path is invalid there, so forward()
@@ -579,8 +614,19 @@ class HPUMambaMixer2(MambaMixer2):
             #    GEMM 2 (gate) is dispatched second.  The Gaudi runtime can
             #    overlap GEMM 2 on the MME with conv+SSM TPC work that
             #    depends only on GEMM 1.
-            states_proj = F.linear(hidden_states, self._states_weight, self._states_bias)
-            gate = F.linear(hidden_states, self._gate_weight, self._gate_bias)
+            if self._fp8_proj:
+                # One cast of the input for both GEMMs; the dequantization is the exponent bias of the MME.
+                xq = torch.ops.hpu.cast_to_fp8_v2(hidden_states, self._q_in_inv, False, False, torch.float8_e4m3fn)[0]
+                states_proj = torch.ops.hpu.fp8_gemm_v2(xq, False, self._states_weight_q, False, None,
+                                                        hidden_states.dtype, self._q_in, self._q_states, None, False)
+                gate = torch.ops.hpu.fp8_gemm_v2(xq, False, self._gate_weight_q, False, None, hidden_states.dtype,
+                                                 self._q_in, self._q_gate, None, False)
+                if self._states_bias is not None:
+                    states_proj = states_proj + self._states_bias
+                    gate = gate + self._gate_bias
+            else:
+                states_proj = F.linear(hidden_states, self._states_weight, self._states_bias)
+                gate = F.linear(hidden_states, self._gate_weight, self._gate_bias)
 
         if mup_vector is not None:
             gate_size = self.tped_intermediate_size
@@ -603,8 +649,21 @@ class HPUMambaMixer2(MambaMixer2):
         # 4. gated MLP (needs both gate from GEMM 2 and ssm_output)
         hidden_states_varlen = self.norm(ssm_output, gate)
 
+        if FP8_PROJ_MEASURE:
+            self._proj_amax = torch.maximum(
+                self._proj_amax,
+                torch.stack([hidden_states.abs().max(), hidden_states_varlen.abs().max()]).float())
+
         # 5. Final linear projection
-        output, _ = self.out_proj(hidden_states_varlen)
+        if self._fp8_proj:
+            yq = torch.ops.hpu.cast_to_fp8_v2(hidden_states_varlen, self._q_out_inv, False, False,
+                                              torch.float8_e4m3fn)[0]
+            output = torch.ops.hpu.fp8_gemm_v2(yq, False, self._out_weight_q, False, None, hidden_states_varlen.dtype,
+                                               self._q_out, self._q_outw, None, False)
+            if self.out_proj.bias is not None:
+                output = output + self.out_proj.bias
+        else:
+            output, _ = self.out_proj(hidden_states_varlen)
 
         # flatten_input models (e.g. nemotron_h) keep the whole model in the
         # flattened [num_tokens, hidden] layout, so the surrounding layers
@@ -673,7 +732,40 @@ class HPUMambaMixer2(MambaMixer2):
             self.register_buffer("_states_bias", None, persistent=False)
             self.register_buffer("_gate_bias", None, persistent=False)
 
+        self._proj_amax = torch.zeros(2, dtype=torch.float32, device=w.device)
+        if _FP8_PROJ_FILE:
+            self._init_fp8_proj()
         self._split_weights_ready = True
+
+    def _init_fp8_proj(self):
+        """Quantize the three projection weights of this layer and make the scale tensors (FP8 projections)."""
+        ranges = _fp8_proj_ranges().get(self.prefix)
+        if ranges is None or self.tp_size != 1 or self._states_weight.dtype != torch.bfloat16:
+            logger.warning("FP8 Mamba projections: no input ranges for %s (or TP > 1), layer stays bf16", self.prefix)
+            return
+        # Scales are 0-dim bf16 tensors on the CPU, as INC makes them for runtime scale patching.
+        cpu = lambda v: torch.tensor(v, dtype=torch.bfloat16)  # noqa: E731
+
+        def quantize(weight):  # [out, in] bf16 on the device -> fp8 [in, out] and its scale
+            scale = _fp8_pow2_scale(float(weight.abs().max()), 0.5)
+            q = torch.ops.hpu.cast_to_fp8_v2(weight.t().contiguous(), cpu(1.0 / scale), False, False,
+                                             torch.float8_e4m3fn)[0]
+            return q, cpu(scale)
+
+        s_in = _fp8_pow2_scale(float(ranges["in"]), 0.25)
+        s_out = _fp8_pow2_scale(float(ranges["out"]), 0.25)
+        states_q, self._q_states = quantize(self._states_weight)
+        gate_q, self._q_gate = quantize(self._gate_weight)
+        out_q, self._q_outw = quantize(self.out_proj.weight.data)
+        self.register_buffer("_states_weight_q", states_q, persistent=False)
+        self.register_buffer("_gate_weight_q", gate_q, persistent=False)
+        self.register_buffer("_out_weight_q", out_q, persistent=False)
+        self._q_in, self._q_in_inv = cpu(s_in), cpu(1.0 / s_in)
+        self._q_out, self._q_out_inv = cpu(s_out), cpu(1.0 / s_out)
+        self._fp8_proj = True
+        if self.prefix.endswith("layers.0.mamba") or ".layers.0." in self.prefix:
+            logger.info("FP8 Mamba projections: %s input scales %g / %g, weight scales %g %g %g", self.prefix, s_in,
+                        s_out, float(self._q_states), float(self._q_gate), float(self._q_outw))
 
     def _use_fast_decode(self, conv_state: torch.Tensor) -> bool:
         return _FAST_DECODE and self.n_groups // self.tp_size == 1 and conv_state.shape[-1] == self.tped_conv_size
