@@ -72,6 +72,13 @@ _FP8_PROJ_FILE = "" if _FP8_PROJ in ("", "0", "measure") else _FP8_PROJ
 # its largest element is hundreds of times the typical one, so a static scale that covers it pushes the
 # typical elements towards the subnormal range of fp8; in_proj reads a plain RMSNorm output.
 _FP8_PROJ_WHICH = os.environ.get("VLLM_GRANITE_FP8_MAMBA_PROJ_WHICH", "both")
+# Channel equalization of out_proj (VLLM_GRANITE_FP8_MAMBA_PROJ_EQ=1, measure and quantize runs alike): the
+# heavy tail of the gated norm output comes from its per-channel weight (median ~8, largest 70..280, smallest
+# ~0). With s_c = that weight rounded to a power of two, the norm multiplies by weight_c / s_c (in [0.7, 1.4])
+# and column c of the out_proj weight is multiplied by s_c: the product is unchanged (powers of two are exact
+# in bf16), but the GEMM input is now a plain normalized vector and the spread moves into the weight, where
+# the floating fp8 format absorbs it.
+_FP8_PROJ_EQ = os.environ.get("VLLM_GRANITE_FP8_MAMBA_PROJ_EQ", "0") == "1"
 _FP8_PROJ_RANGES: dict | None = None
 _FP8_MAX = 448.0  # largest float8_e4m3fn value on Gaudi3
 
@@ -655,9 +662,9 @@ class HPUMambaMixer2(MambaMixer2):
         hidden_states_varlen = self.norm(ssm_output, gate)
 
         if FP8_PROJ_MEASURE:
-            self._proj_amax = torch.maximum(
-                self._proj_amax,
-                torch.stack([hidden_states.abs().max(), hidden_states_varlen.abs().max()]).float())
+            out_in = hidden_states_varlen * self._eq_inv if _FP8_PROJ_EQ else hidden_states_varlen
+            self._proj_amax = torch.maximum(self._proj_amax,
+                                            torch.stack([hidden_states.abs().max(), out_in.abs().max()]).float())
 
         # 5. Final linear projection
         if self._fp8_out:
@@ -738,6 +745,12 @@ class HPUMambaMixer2(MambaMixer2):
             self.register_buffer("_gate_bias", None, persistent=False)
 
         self._proj_amax = torch.zeros(2, dtype=torch.float32, device=w.device)
+        if _FP8_PROJ_EQ and (FP8_PROJ_MEASURE or _FP8_PROJ_FILE) and getattr(self.norm, "weight", None) is not None:
+            # s_c: the norm weight of channel c rounded to a power of two (tiny weights: 2^-8).
+            mag = self.norm.weight.data.float().abs().clamp(min=2.0**-8, max=2.0**12)
+            eq = torch.pow(2.0, torch.round(torch.log2(mag)))
+            self.register_buffer("_eq", eq.to(self.norm.weight.dtype), persistent=False)
+            self.register_buffer("_eq_inv", (1.0 / eq).to(self.norm.weight.dtype), persistent=False)
         if _FP8_PROJ_FILE:
             self._init_fp8_proj()
         self._split_weights_ready = True
@@ -767,7 +780,12 @@ class HPUMambaMixer2(MambaMixer2):
             self._q_in, self._q_in_inv = cpu(s_in), cpu(1.0 / s_in)
             self._fp8_proj = True
         if _FP8_PROJ_WHICH in ("both", "out"):
-            out_q, self._q_outw = quantize(self.out_proj.weight.data)
+            out_w = self.out_proj.weight.data
+            if _FP8_PROJ_EQ and hasattr(self, "_eq"):
+                # Move the per-channel scale from the norm weight into the columns of the out_proj weight.
+                out_w = out_w * self._eq[None, :]
+                self.norm.weight.data.mul_(self._eq_inv)
+            out_q, self._q_outw = quantize(out_w)
             self.register_buffer("_out_weight_q", out_q, persistent=False)
             self._q_out, self._q_out_inv = cpu(s_out), cpu(1.0 / s_out)
             self._fp8_out = True
