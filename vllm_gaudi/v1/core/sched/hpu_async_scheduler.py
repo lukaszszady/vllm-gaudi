@@ -9,9 +9,21 @@ from vllm.v1.request import Request, RequestStatus
 
 # Granite 4.0-H POC: never give a prompt a partial prefill chunk when the rest of it fits into one step.
 _WHOLE_PROMPT_PREFILL = os.environ.get("VLLM_WHOLE_PROMPT_PREFILL", "0") == "1"
+# Granite 4.0-H POC, stage 5 (VLLM_PREFILL_BUDGET_PLUS_DECODES=1): the token budget of a step is
+# max_num_batched_tokens for the prompts plus one token for every sequence that may be decoding. With the stock
+# accounting the decode tokens come out of the same budget: with 8192 and prompts of 4096 tokens the second
+# prompt of a step loses as many tokens as there are running decodes, and its last few tokens become a prefill
+# pass of their own in the next step (about 40 ms on HPU, where every prefill pass of the hybrid model is a full
+# forward, and it delays every running decode). No forward gets larger: prompts are prefilled one at a time.
+_PREFILL_BUDGET_PLUS_DECODES = os.environ.get("VLLM_PREFILL_BUDGET_PLUS_DECODES", "0") == "1"
 
 
 class HPUAsyncScheduler(AsyncScheduler):
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if _PREFILL_BUDGET_PLUS_DECODES:
+            self.max_num_scheduled_tokens += self.max_num_running_reqs
 
     def _reserve_prefill_lookahead(self, request: Request, num_computed_tokens: int, num_new_tokens: int) -> int:
         """HPU override (VLLM_WHOLE_PROMPT_PREFILL=1): keep prompts whole.
