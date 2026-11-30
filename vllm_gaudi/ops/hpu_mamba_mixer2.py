@@ -72,6 +72,17 @@ _FP8_PROJ_FILE = "" if _FP8_PROJ in ("", "0", "measure") else _FP8_PROJ
 # its largest element is hundreds of times the typical one, so a static scale that covers it pushes the
 # typical elements towards the subnormal range of fp8; in_proj reads a plain RMSNorm output.
 _FP8_PROJ_WHICH = os.environ.get("VLLM_GRANITE_FP8_MAMBA_PROJ_WHICH", "both")
+# Stage 5: finer choice, parts joined with "+": z (the gate GEMM of in_proj), x (the conv / SSM input columns of
+# the states GEMM), bcdt (its B, C and dt columns: 384 of 16768 outputs), out (out_proj). "in" = z+x+bcdt,
+# "both" = in+out, "inxz" = z+x. With x in FP8 and bcdt not, the states GEMM is split: x in FP8 and a small
+# bf16 GEMM for B, C and dt. Reason: an FP8 GEMM output carries about 2% of rounding noise per element; on z
+# and x that is noise on a feed-forward path, on dt, B and C it goes into the recurrence of the SSM state
+# (h = h * exp(dt * A) + dt * B * x) at every token.
+_FP8_PROJ_PARTS: set = set()
+for _p in _FP8_PROJ_WHICH.replace(",", "+").split("+"):
+    _FP8_PROJ_PARTS |= {"in": {"z", "x", "bcdt"}, "both": {"z", "x", "bcdt", "out"}, "inxz": {"z", "x"}}.get(_p, {_p})
+if "bcdt" in _FP8_PROJ_PARTS and "x" not in _FP8_PROJ_PARTS:
+    raise ValueError("VLLM_GRANITE_FP8_MAMBA_PROJ_WHICH: bcdt in FP8 needs x in FP8 (one states GEMM)")
 # Channel equalization of out_proj (VLLM_GRANITE_FP8_MAMBA_PROJ_EQ=1, measure and quantize runs alike): the
 # heavy tail of the gated norm output comes from its per-channel weight (median ~8, largest 70..280, smallest
 # ~0). With s_c = that weight rounded to a power of two, the norm multiplies by weight_c / s_c (in [0.7, 1.4])
@@ -583,7 +594,10 @@ class HPUMambaMixer2(MambaMixer2):
         self._dense_mismatch = torch.zeros((), dtype=torch.int32)
 
         # FP8 projections (VLLM_GRANITE_FP8_MAMBA_PROJ): set up in _init_split_weights.
-        self._fp8_proj = False  # in_proj
+        self._fp8_proj = False  # in_proj: any of its GEMMs in FP8 (the input is cast once)
+        self._fp8_x = False  # states GEMM in FP8 (x, and B, C, dt unless _fp8_bcdt_split)
+        self._fp8_z = False  # gate GEMM in FP8
+        self._fp8_bcdt_split = False  # B, C, dt columns as a bf16 GEMM of their own
         self._fp8_out = False  # out_proj
         self._proj_amax = torch.zeros(2)  # measure mode: largest |input| of in_proj and of out_proj
 
@@ -629,10 +643,20 @@ class HPUMambaMixer2(MambaMixer2):
             if self._fp8_proj:
                 # One cast of the input for both GEMMs; the dequantization is the exponent bias of the MME.
                 xq = torch.ops.hpu.cast_to_fp8_v2(hidden_states, self._q_in_inv, False, False, torch.float8_e4m3fn)[0]
-                states_proj = torch.ops.hpu.fp8_gemm_v2(xq, False, self._states_weight_q, False, None,
-                                                        hidden_states.dtype, self._q_in, self._q_states, None, False)
-                gate = torch.ops.hpu.fp8_gemm_v2(xq, False, self._gate_weight_q, False, None, hidden_states.dtype,
-                                                 self._q_in, self._q_gate, None, False)
+                if self._fp8_x:
+                    states_proj = torch.ops.hpu.fp8_gemm_v2(xq, False, self._states_weight_q, False, None,
+                                                            hidden_states.dtype, self._q_in, self._q_states, None,
+                                                            False)
+                    if self._fp8_bcdt_split:
+                        # B, C and dt in bf16: a GEMM of 384 outputs next to the FP8 one of x
+                        states_proj = torch.cat([states_proj, F.linear(hidden_states, self._bcdt_weight)], dim=-1)
+                else:
+                    states_proj = F.linear(hidden_states, self._states_weight)
+                if self._fp8_z:
+                    gate = torch.ops.hpu.fp8_gemm_v2(xq, False, self._gate_weight_q, False, None, hidden_states.dtype,
+                                                     self._q_in, self._q_gate, None, False)
+                else:
+                    gate = F.linear(hidden_states, self._gate_weight)
                 if self._states_bias is not None:
                     states_proj = states_proj + self._states_bias
                     gate = gate + self._gate_bias
@@ -772,14 +796,25 @@ class HPUMambaMixer2(MambaMixer2):
 
         s_in = _fp8_pow2_scale(float(ranges["in"]), 0.25)
         s_out = _fp8_pow2_scale(float(ranges["out"]), 0.25)
-        if _FP8_PROJ_WHICH in ("both", "in"):
-            states_q, self._q_states = quantize(self._states_weight)
-            gate_q, self._q_gate = quantize(self._gate_weight)
-            self.register_buffer("_states_weight_q", states_q, persistent=False)
-            self.register_buffer("_gate_weight_q", gate_q, persistent=False)
+        if _FP8_PROJ_PARTS & {"z", "x"}:
             self._q_in, self._q_in_inv = cpu(s_in), cpu(1.0 / s_in)
             self._fp8_proj = True
-        if _FP8_PROJ_WHICH in ("both", "out"):
+        if "x" in _FP8_PROJ_PARTS:
+            nx = self.tped_intermediate_size
+            if "bcdt" in _FP8_PROJ_PARTS:
+                states_q, self._q_states = quantize(self._states_weight)
+            else:
+                # x in FP8; B, C and dt stay a bf16 GEMM of their own (rows nx.. of the states weight)
+                states_q, self._q_states = quantize(self._states_weight[:nx])
+                self.register_buffer("_bcdt_weight", self._states_weight[nx:].clone().contiguous(), persistent=False)
+                self._fp8_bcdt_split = True
+            self.register_buffer("_states_weight_q", states_q, persistent=False)
+            self._fp8_x = True
+        if "z" in _FP8_PROJ_PARTS:
+            gate_q, self._q_gate = quantize(self._gate_weight)
+            self.register_buffer("_gate_weight_q", gate_q, persistent=False)
+            self._fp8_z = True
+        if "out" in _FP8_PROJ_PARTS:
             out_w = self.out_proj.weight.data
             if _FP8_PROJ_EQ and hasattr(self, "_eq"):
                 # Move the per-channel scale from the norm weight into the columns of the out_proj weight.
