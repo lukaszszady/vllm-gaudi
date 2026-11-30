@@ -34,6 +34,35 @@ SHARED_SCALES = MODE == "shared"
 # 8 ms instead of 17: the ITL of such a server is the host limit of the step, measured directly.
 HOST_PROBE = os.environ.get("VLLM_GRANITE_HOST_PROBE", "").lower()
 _HOST_PROBE_MAX_ROWS = 64
+# Stage 5 (VLLM_GRANITE_MOE_TAIL_TABLE=<json>, {"first_unused": [X per decoder layer], "tokens": 32}): the first
+# chunk of the op that is expected to stay empty in a decode batch of that many tokens, per layer (0 = no hint).
+# The graph compiler schedules the chunks from there on so that the empty ones are dropped instead of run as
+# null GEMMs (about 1 us each); a chunk past X that does get tokens costs about 7 us more than before. The
+# number of experts hit is a property of the layer (layers 0-8 hit 60-68 of 72 in the benchmark, the others
+# 46-56), so one threshold for all layers is a compromise. The hint travels as the total_experts argument of the
+# op: nothing but the heuristic of the graph compiler reads it (moe_metadata_db.cpp, chunks <= local experts:
+# X = u + ceil(0.1 * u), u = ceil(tokens * top_k * local_experts / total_experts)), and being a node parameter
+# it gives the layers with different hints recipes of their own. The output of the op does not depend on it.
+_TAIL_TABLE_FILE = os.environ.get("VLLM_GRANITE_MOE_TAIL_TABLE", "")
+_TAIL_TABLE = None
+if _TAIL_TABLE_FILE:
+    import json
+    import math
+    with open(_TAIL_TABLE_FILE) as _f:
+        _TAIL_TABLE = json.load(_f)
+
+
+def _total_experts_hint(first_unused: int, tokens: int, top_k: int, local_experts: int) -> tuple[int, int]:
+    """(total_experts, X): the argument for which the heuristic answers the largest X <= first_unused."""
+    best = (0, 0)
+    slots = tokens * top_k * local_experts
+    for total in range(local_experts, 8 * slots // max(first_unused, 1)):
+        used = math.ceil(slots / total)
+        x = used + math.ceil(used * 0.1)
+        if x <= first_unused:
+            best = (total, x)
+            break
+    return best
 
 
 def _stack(tensors: list[torch.Tensor]) -> torch.Tensor:
@@ -93,6 +122,9 @@ class StackedFp8MoE(torch.nn.Module):
                 if shared_scales:
                     self.non_uniform.append(f"{kind}: {len(values)} values {min(values):g}..{max(values):g}")
         self.graph_inputs = 3 + len(self._scale_shared) + sum(len(v) for v in self._scale_lists.values())
+        # Stage 5: hint of the first unused chunk for decode batches of tail_tokens rows (set by install()).
+        self.tail_tokens = 0
+        self.tail_total_experts = 0
 
     def _scales(self, kind: str):
         shared = self._scale_shared.get(kind)
@@ -102,6 +134,9 @@ class StackedFp8MoE(torch.nn.Module):
         if HOST_PROBE == "nomoe" and hidden_states.shape[0] <= _HOST_PROBE_MAX_ROWS:
             return torch.zeros_like(hidden_states)
         qinput = self._dispatch(self.quant_input(hidden_states))
+        extra = self._extra_kwargs(qinput.shape[0], activation=activation)
+        if self.tail_total_experts and qinput.shape[0] == self.tail_tokens:
+            extra = dict(extra, total_experts=self.tail_total_experts)
         return self._moe(hidden_states=qinput,
                          expert_routing_table=expert_routing_table,
                          router_weights=router_weights,
@@ -114,7 +149,7 @@ class StackedFp8MoE(torch.nn.Module):
                          permuted_weights=False,
                          experts_min=self.experts_min,
                          experts_max=self.experts_max,
-                         **self._extra_kwargs(qinput.shape[0], activation=activation))
+                         **extra)
 
 
 def _eligible(op) -> str | None:
@@ -136,7 +171,7 @@ def install(model: torch.nn.Module) -> int:
     """Replace the INC-patched MoE ops of the model. Returns the number of replaced ops."""
     if not ENABLED:
         return 0
-    done, skipped, non_uniform, inputs = 0, {}, [], set()
+    done, skipped, non_uniform, inputs, tail_hints = 0, {}, [], set(), []
     for name, parent in list(model.named_modules()):
         op = getattr(parent, "moe_op", None)
         if op is None or isinstance(op, StackedFp8MoE):
@@ -147,6 +182,14 @@ def install(model: torch.nn.Module) -> int:
             continue
         new = StackedFp8MoE(op, SHARED_SCALES)
         parent.moe_op = new
+        if _TAIL_TABLE is not None:
+            table, tokens = _TAIL_TABLE["first_unused"], int(_TAIL_TABLE.get("tokens", 32))
+            x = int(table[done]) if done < len(table) else 0
+            if 0 < x < new.num_experts:
+                top_k = int(_TAIL_TABLE.get("top_k", 10))
+                new.tail_total_experts, got = _total_experts_hint(x, tokens, top_k, new.num_experts)
+                new.tail_tokens = tokens if new.tail_total_experts else 0
+                tail_hints.append(f"{done}:{got}")
         done += 1
         inputs.add(new.graph_inputs)
         non_uniform += [f"{name}: {x}" for x in new.non_uniform]
@@ -155,6 +198,9 @@ def install(model: torch.nn.Module) -> int:
     if non_uniform:
         logger.warning("Granite FP8 MoE: %d scale lists are not uniform and stay per expert, e.g. %s", len(non_uniform),
                        "; ".join(non_uniform[:3]))
+    if _TAIL_TABLE is not None:
+        logger.info("Granite FP8 MoE: first unused chunk per layer from %s (layer:X): %s", _TAIL_TABLE_FILE,
+                    " ".join(tail_hints) or "none")
     if HOST_PROBE:
         logger.warning("Granite FP8 MoE: VLLM_GRANITE_HOST_PROBE=%s, the MoE ops return zeros for batches of up to %d "
                        "rows: a diagnostic of the host limit, the model output is meaningless", HOST_PROBE,
