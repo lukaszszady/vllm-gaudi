@@ -28,6 +28,12 @@ logger = init_logger()
 MODE = os.environ.get("VLLM_GRANITE_FP8_MOE_STACKED", "0").lower()
 ENABLED = MODE in ("1", "true", "shared")
 SHARED_SCALES = MODE == "shared"
+# Stage 5 diagnostic, never part of a candidate (VLLM_GRANITE_HOST_PROBE=nomoe): in decode-sized batches the
+# op returns zeros instead of running the experts. The model output is then meaningless, but the host does
+# the same work per decode step (the same graphs, minus six inputs per layer) while the device needs about
+# 8 ms instead of 17: the ITL of such a server is the host limit of the step, measured directly.
+HOST_PROBE = os.environ.get("VLLM_GRANITE_HOST_PROBE", "").lower()
+_HOST_PROBE_MAX_ROWS = 64
 
 
 def _stack(tensors: list[torch.Tensor]) -> torch.Tensor:
@@ -93,6 +99,8 @@ class StackedFp8MoE(torch.nn.Module):
         return [shared] * self.num_experts if shared is not None else self._scale_lists[kind]
 
     def forward(self, hidden_states, expert_routing_table, router_weights, permuted_weights=True, activation="silu"):
+        if HOST_PROBE == "nomoe" and hidden_states.shape[0] <= _HOST_PROBE_MAX_ROWS:
+            return torch.zeros_like(hidden_states)
         qinput = self._dispatch(self.quant_input(hidden_states))
         return self._moe(hidden_states=qinput,
                          expert_routing_table=expert_routing_table,
@@ -147,4 +155,8 @@ def install(model: torch.nn.Module) -> int:
     if non_uniform:
         logger.warning("Granite FP8 MoE: %d scale lists are not uniform and stay per expert, e.g. %s", len(non_uniform),
                        "; ".join(non_uniform[:3]))
+    if HOST_PROBE:
+        logger.warning("Granite FP8 MoE: VLLM_GRANITE_HOST_PROBE=%s, the MoE ops return zeros for batches of up to %d "
+                       "rows: a diagnostic of the host limit, the model output is meaningless", HOST_PROBE,
+                       _HOST_PROBE_MAX_ROWS)
     return done
