@@ -34,6 +34,9 @@ import os
 
 logger = logging.getLogger(__name__)
 
+# DIAG-ONLY A/B switch: run the GQA decode GEMMs without the broadcast size-1 dim.
+_diag_pa_merge_m = os.environ.get("VLLM_DIAG_PA_MERGE_M", "0") == "1"
+
 # MAX_EXPERTS_PER_SLICE is needed for 1.20, up to 64 experts per slice
 try:
     MAX_EXPERTS_PER_SLICE = int(os.environ.get("MAX_EXPERTS_PER_SLICE", -1))
@@ -97,6 +100,17 @@ def matmul_shape(lhs, rhs):
     common_shape = [max(left, right) for left, right in zip(lhs_shape[:-2], rhs_shape[:-2])]
     result = common_shape + [lhs_shape[-2]] + [rhs_shape[-1]]
     return result
+
+
+class _PaMergedMatmulAV(torch.nn.Module):
+    """Diag helper: A@V GEMM without the broadcast size-1 dim in the head dim."""
+
+    def __init__(self, matmul_op):
+        super().__init__()
+        self.matmul_op = matmul_op
+
+    def forward(self, attn, value):
+        return self.matmul_op(attn.squeeze(-2), value.squeeze(2)).unsqueeze(-2)
 
 
 def pipelined_pa(attn, value, block_bias, block_groups, block_mapping, sink, batch_size, matmul_av_op,
@@ -269,6 +283,11 @@ def flat_pa(query, key_cache, value_cache, block_list, block_mapping, block_bias
         if position_bias is not None:
             position_bias = position_bias.float()
         attn = matmul_qk_op(query, key, out=attn)
+    elif _diag_pa_merge_m and kv_heads != q_heads and sinks is None and position_bias is None and k_scales is None \
+            and v_scales is None and not isinstance(matmul_qk_op, FP8Matmul) and not isinstance(matmul_av_op, FP8Matmul):
+        # Merge the q_per_kv heads into the GEMM M dim instead of broadcasting a size-1 dim.
+        attn = matmul_qk_op(query.squeeze(-2), key.squeeze(2)).unsqueeze(-2)
+        matmul_av_op = _PaMergedMatmulAV(matmul_av_op)
     else:
         attn = matmul_qk_op(query, key)
 
