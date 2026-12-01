@@ -105,7 +105,6 @@ Currently:
 import functools
 import gc
 import importlib
-import inspect
 import os
 from typing import Any, Callable, Optional
 
@@ -406,60 +405,32 @@ def _patch_granite_hybrid_layer_types() -> None:
     layer_types["linear_attention"] = layer_types["mamba"]
 
 
+_UPSTREAM_MAMBA_BIND_KV_CACHE = None
+
+
 def _hpu_mamba_bind_kv_cache(self, kv_cache) -> None:
-    """HPU-safe replacement for ``MambaBase.bind_kv_cache``.
+    """Store the HPU per-layer Mamba cache tuple unchanged; packed pages go
+    through the upstream method.
 
-    Upstream vLLM PR #44456 ("[3/N][KV-Cache Layout Refactor] Standardize
-    Mamba cache") replaced the old direct assignment
-    (``forward_context[layer_name].kv_cache = kv_cache`` in
-    ``vllm.v1.worker.utils.bind_kv_cache``) with a per-layer
-    ``MambaBase.bind_kv_cache`` that unpacks a single packed ``[B, 1, 1, C]``
-    int8 page view via ``kv_cache.squeeze(dim=(1, 2))``.
-
-    The HPU model runner never packs the Mamba state into one int8 page:
-    ``HPUModelRunner.initialize_kv_cache`` allocates a separate tensor per
-    state (conv/ssm) and always stores a ``tuple``/``list`` in the ``kv_caches``
-    dict for every MambaSpec layer (see the standard, hybrid and
-    naive-cache-sharing branches — each ends in ``kv_caches[...] = tuple(...)``
-    or ``= state_tensors``). ``bind_kv_cache`` therefore only ever receives that
-    pre-split sequence on HPU; the upstream ``.squeeze`` path would raise
-    ``AttributeError: 'tuple' object has no attribute 'squeeze'`` at EngineCore
-    init (crashes ``run_granite_4_h_load_generate_test`` for
-    ibm-granite/granite-4.0-h-small).
-
-    Restore the pre-#44456 contract by assigning the pre-split sequence
-    directly. This patch is HPU-only (installed from the HPU plugin), so the
-    single-int8-page allocation never reaches it; ``tuple(kv_cache)`` would
-    silently iterate a raw tensor's leading dim, so guard the contract instead
-    of coercing.
+    ``HPUModelRunner.initialize_kv_cache`` stores a tuple/list of per-state
+    tensors for MambaSpec layers; the upstream unpack of a packed
+    ``[B, 1, 1, C]`` page would raise ``AttributeError`` on that tuple.
 
     Upstream ref: https://github.com/vllm-project/vllm/pull/44456
     """
-    assert isinstance(
-        kv_cache,
-        (tuple,
-         list)), (f"HPU MambaBase.bind_kv_cache expects a pre-split conv/ssm sequence, got {type(kv_cache).__name__}")
-    self.kv_cache = tuple(kv_cache)
+    if isinstance(kv_cache, (tuple, list)):
+        self.kv_cache = tuple(kv_cache)
+    elif _UPSTREAM_MAMBA_BIND_KV_CACHE is not None:
+        _UPSTREAM_MAMBA_BIND_KV_CACHE(self, kv_cache)
+    else:
+        self.kv_cache = kv_cache.squeeze(dim=(1, 2))
 
 
 def _patch_mamba_bind_kv_cache() -> None:
     """Install the HPU-safe ``MambaBase.bind_kv_cache`` replacement.
 
-    Guarded so this is a no-op unless the target actually exists and still
-    uses the ``squeeze``-based unpacking introduced by PR #44456:
-
-    * If ``vllm.model_executor.layers.mamba.abstract.MambaBase`` cannot be
-      imported or has no ``bind_kv_cache`` attribute (import-path or API
-      change), skip silently — nothing to patch.
-    * If the upstream method no longer calls ``.squeeze(`` (upstream reverted
-      to a direct assignment), skip — the AttributeError this patch works
-      around can no longer occur, and overwriting would only risk masking a
-      future upstream change.
-
     Deferred to ``load_general_plugins`` time so the ``vllm.model_executor``
     import chain runs after the platform is ready.
-
-    Upstream ref: https://github.com/vllm-project/vllm/pull/44456
     """
     try:
         from vllm.model_executor.layers.mamba.abstract import MambaBase
@@ -473,15 +444,8 @@ def _patch_mamba_bind_kv_cache() -> None:
     if upstream is _hpu_mamba_bind_kv_cache:
         return  # Already installed (idempotent within this process).
 
-    # Only patch when the upstream body still does the squeeze-based unpacking
-    # that trips on HPU's pre-split tuple; otherwise leave upstream untouched.
-    try:
-        source = inspect.getsource(upstream)
-    except (OSError, TypeError):
-        source = ""  # Builtin/C or source unavailable — assume it needs the patch.
-    if source and ".squeeze(" not in source:
-        return  # Upstream no longer squeezes — the tuple crash cannot occur.
-
+    global _UPSTREAM_MAMBA_BIND_KV_CACHE
+    _UPSTREAM_MAMBA_BIND_KV_CACHE = upstream
     MambaBase.bind_kv_cache = _hpu_mamba_bind_kv_cache
 
 
@@ -742,7 +706,7 @@ def _patch_check_shm_free_space() -> None:
     _shm_mod.check_shm_free_space = _hpu_check_shm_free_space
 
 
-def _hpu_free_blocks(self, ordered_blocks) -> None:
+def _hpu_free_blocks(self, ordered_blocks, evict_first: bool = False) -> None:
     """Single-pass ``BlockPool.free_blocks`` for ``enable_caching=False``.
 
     Upstream vLLM PR #42656 rewrote ``free_blocks`` to partition freed blocks
@@ -758,14 +722,19 @@ def _hpu_free_blocks(self, ordered_blocks) -> None:
     """
     if self.enable_caching:
         assert _ORIGINAL_FREE_BLOCKS is not None  # set by _patch_free_blocks before install
-        return _ORIGINAL_FREE_BLOCKS(self, ordered_blocks)
+        return _ORIGINAL_FREE_BLOCKS(self, ordered_blocks, evict_first=evict_first)
 
     freed_blocks = []
     for block in ordered_blocks:
+        if block.is_null:  # skip, as in upstream
+            continue
         block.ref_cnt -= 1
-        if block.ref_cnt == 0 and not block.is_null:
+        if block.ref_cnt == 0:
             freed_blocks.append(block)
-    self.free_block_queue.append_n(freed_blocks)
+    if evict_first:
+        self.free_block_queue.prepend_n(freed_blocks)
+    else:
+        self.free_block_queue.append_n(freed_blocks)
 
 
 _ORIGINAL_FREE_BLOCKS: Optional[Callable] = None
