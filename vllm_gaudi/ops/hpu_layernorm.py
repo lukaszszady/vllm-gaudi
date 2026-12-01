@@ -37,7 +37,7 @@ class HPUGemmaRMSNorm(GemmaRMSNorm):
         residual: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         if x.device.type != "hpu":
-            return GemmaRMSNorm.forward_native(self, x)
+            return GemmaRMSNorm.forward_native(self, x, residual)
 
         from vllm_gaudi.extension.kernels import rms_norm
         HPUFusedRMSNorm = rms_norm()
