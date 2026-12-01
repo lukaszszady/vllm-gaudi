@@ -7268,7 +7268,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
     def _generate_profiling(self, prompt_cfg, decode_cfg):
         steps = 3
-        profiler = setup_profiler(warmup=steps - 1, active=1)
+        profiler = setup_profiler(warmup=steps - 1, active=1, on_trace_ready=None)
         if prompt_cfg and prompt_cfg not in self.bucketing_manager.prompt_buckets:
             self.bucketing_manager.prompt_buckets.insert(0, prompt_cfg)
         elif decode_cfg and decode_cfg not in self.bucketing_manager.decode_buckets:
@@ -7280,6 +7280,25 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             torch.hpu.synchronize()
             profiler.step()
         profiler.stop()
+        self._diag_log_step(profiler)
+
+    def _diag_log_step(self, profiler):
+        # Dump the recorded step trace and its top-op table before the
+        # 'Finished profiling' exit.
+        rank = os.getenv('RANK') or str(os.getpid())
+        trace_dir = os.getenv('VLLM_PROFILE_DIR', '/root/results')
+        trace_path = os.path.join(trace_dir, f'diag_trace_rank{rank}.json')
+        try:
+            os.makedirs(trace_dir, exist_ok=True)
+            profiler.profiler.export_chrome_trace(trace_path)
+        except Exception as e:
+            logger.warning("DIAG-PROF: chrome trace export failed: %s", e)
+            trace_path = 'unavailable'
+        key_averages = profiler.key_averages()
+        device_us = sum(ev.self_device_time_total for ev in key_averages)
+        logger.info("DIAG-PROF: synthetic step self device time total: %.0f us (trace: %s)", device_us, trace_path)
+        logger.info("DIAG-PROF: top ops by self device time:\n%s",
+                    key_averages.table(sort_by='self_device_time_total', row_limit=40))
 
     @staticmethod
     def _parse_profile_cfg(profile_cfg):
