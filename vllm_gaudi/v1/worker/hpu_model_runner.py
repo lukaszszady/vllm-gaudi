@@ -1899,6 +1899,25 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.scheduler_output: SchedulerOutput | None = None
         self.warmup_mode: bool = False
         self.batch_changed: bool = False
+        self._real_decode_step: int = 0
+        self._real_decode_rank: int = 0
+        self._real_decode_profiler = None
+        self._real_decode_wall_start: float = 0.0
+        cfg = os.environ.get("VLLM_DIAG_REAL_DECODE_PROFILE", "")
+        parts = cfg.split(":")
+        try:
+            self._real_decode_start, self._real_decode_count = (int(parts[0]),
+                                                                int(parts[1])) if len(parts) == 2 else (0, 0)
+        except ValueError:
+            self._real_decode_start, self._real_decode_count = 0, 0
+        self._real_decode_diag = self._real_decode_start > 0 and self._real_decode_count > 0
+        if not self._real_decode_diag and cfg:
+            logger.warning("DIAG real decode: invalid VLLM_DIAG_REAL_DECODE_PROFILE=%r, expected <start>:<n>; disabled",
+                           cfg)
+        if self._real_decode_diag:
+            self._real_decode_rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else os.getpid()
+            logger.info("DIAG real decode rank%d: steps %d..%d of serving will be profiled", self._real_decode_rank,
+                        self._real_decode_start, self._real_decode_start + self._real_decode_count - 1)
         # WA for chunked attention support
         self.model_has_chunked_attention = False
         self.is_causal = False
@@ -5649,6 +5668,19 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_decodes = len(pd_info.decode_req_ids)
         num_prefills = len(pd_info.prompt_req_ids)
         num_reqs = num_decodes + num_prefills
+        if self._real_decode_diag and not warmup_mode and num_decodes > 0 and num_prefills == 0:
+            idx = self._real_decode_step
+            if self._real_decode_start <= idx < self._real_decode_start + self._real_decode_count:
+                if idx == self._real_decode_start and self._real_decode_profiler is None:
+                    logger.info("DIAG real decode rank%s: profiling decode steps %d..%d", self._real_decode_rank,
+                                self._real_decode_start, self._real_decode_start + self._real_decode_count - 1)
+                    self._real_decode_profiler = setup_profiler(warmup=0,
+                                                                active=self._real_decode_count,
+                                                                on_trace_ready=lambda _: None,
+                                                                record_shapes=True)
+                    self._real_decode_profiler.start()
+                self._real_decode_wall_start = time.perf_counter()
+            self._real_decode_step += 1
         if self.use_async_scheduling:
             self.invalid_req_indices: list[int] = []
         with self.profiler.record_event('internal', 'prepare_input_tensors'):
@@ -6130,6 +6162,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self.maybe_wait_for_kv_save()
             finished_sending, finished_recving = self.get_finished_kv_transfers(scheduler_output)  # type: ignore
             invalid_block_ids = self.get_kv_load_errors()
+
+        if self._real_decode_profiler is not None:
+            torch.hpu.synchronize()
+            wall_ms = (time.perf_counter() - self._real_decode_wall_start) * 1000
+            self._real_decode_profiler.step()
+            logger.info("DIAG real decode step %d: host_ms=%.3f bs=%d", self._real_decode_step - 1, wall_ms, num_reqs)
+            if self._real_decode_step >= self._real_decode_start + self._real_decode_count:
+                self._real_decode_finish()
 
         if self.use_async_scheduling:
             assert_output_rows(all_req_ids, len(postprocessed_sampled_token_ids), req_ids_output_copy)
@@ -7227,6 +7267,22 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 logger.warning("Cleanup after a failed dummy step failed", exc_info=True)
             raise
         self.execute_model(cleanup, warmup_mode=True)
+
+    def _real_decode_finish(self):
+        profiler = self._real_decode_profiler
+        self._real_decode_profiler = None
+        if profiler is None:
+            return
+        torch.hpu.synchronize()
+        profiler.stop()
+        # Same trace export and per-shape device table as the dummy-batch path.
+        logger.info("DIAG real decode rank%s: exporting trace and per-shape device table", self._real_decode_rank)
+        try:
+            self._diag_log_step(profiler)
+        except Exception as e:
+            logger.warning("DIAG real decode rank%s: trace export failed: %s", self._real_decode_rank, e)
+        logger.info("DIAG real decode rank%s: %d steps profiled, output complete", self._real_decode_rank,
+                    self._real_decode_count)
 
     def _generate_profiling(self, prompt_cfg, decode_cfg):
         steps = 3
