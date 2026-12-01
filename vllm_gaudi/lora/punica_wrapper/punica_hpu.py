@@ -128,7 +128,7 @@ class PunicaWrapperHPU(PunicaWrapperBase):
             wa = wa.reshape(num_loras * lora_rank, wa.shape[2]).transpose(0, 1)
             wa = wa.to(x.dtype)
             out = x @ wa
-            out = out * mask
+            out = out * mask.to(x.dtype)
             out = out.reshape(out.shape[0], num_loras, lora_rank).sum(dim=1)
             y[slice_idx] += out * scale
 
@@ -153,7 +153,7 @@ class PunicaWrapperHPU(PunicaWrapperBase):
             x_i = x[slice_idx]
             wb = wb.to(x_i.dtype)
             x_expanded = x_i.repeat(1, num_loras)
-            x_expanded = x_expanded * mask
+            x_expanded = x_expanded * mask.to(x_i.dtype)
             out = x_expanded @ wb
             out = out.to(y.dtype)
             if add_inputs:

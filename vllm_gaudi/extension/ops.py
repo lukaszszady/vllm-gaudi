@@ -604,10 +604,11 @@ def dispatch_bgmv_linear(
     wa = wa.reshape(wa.shape[0] * wa.shape[1], wa.shape[2]).transpose(0, 1)
     wb = wb.reshape(wb.shape[0] * wb.shape[1], wb.shape[2])
 
-    out = x @ wa
+    # LoRA weights and the mask may be in lora_dtype while activations use the model dtype.
+    out = x @ wa.to(x.dtype)
     assert (out.shape == mask.shape)
-    out = out * mask
-    out = out @ wb
+    out = out * mask.to(x.dtype)
+    out = out @ wb.to(x.dtype)
     y += out * scale
 
 
@@ -631,11 +632,13 @@ def dispatch_bgmv_embedding(
     assert layer_idx == 0, f'layer_idx should be 0, but got {layer_idx}'
     max_loras = wb_t_all.size(0)
 
+    # LoRA weights and the mask may be in lora_dtype while activations use the model dtype.
+    mask = LoraMask.getLoraMask()
     x = x.repeat(1, max_loras)
-    x = x * LoraMask.getLoraMask()
+    x = x * mask.to(x.dtype)
     wb = wb_t_all[:, 0, :, :].transpose(1, 2)
     wb = wb.reshape(wb.shape[0] * wb.shape[1], wb.shape[2])
-    out = x @ wb
+    out = x @ wb.to(x.dtype)
     y += out
 
 
