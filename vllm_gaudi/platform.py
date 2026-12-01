@@ -204,15 +204,6 @@ class HpuPlatform(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
-        # Register OOT ops on direct model-building paths (unit tests,
-        # scripts) that build configs without the engine (EngineArgs loads
-        # general plugins; tests do not). Keep HPU plugins out of non-HPU
-        # configs: the patches and OOT swaps are HPU-only.
-        if vllm_config.device_config.device_type == "hpu":
-            import vllm.plugins as vllm_plugins
-
-            if not vllm_plugins.plugins_loaded:
-                vllm_plugins.load_general_plugins()
         # Apply torch.compile/eager-only env defaults here (engine construction
         # time) instead of at plugin registration time, so they cannot leak into
         # a lazy-mode subprocess (GAUDISW-248809) and always respect values the
