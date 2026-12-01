@@ -400,12 +400,15 @@ class HabanaMemoryProfiler:
             self.final_host_memory - self.initial_host_memory
 
 
-def setup_profiler(warmup, active):
+def setup_profiler(warmup, active, on_trace_ready=None):
+    # torch 2.14 removed the use_cuda arg the Habana wrapper forwards, so
+    # build the real profiler class directly.
     schedule = torch.profiler.schedule(wait=0, warmup=warmup, active=active, repeat=1)
     activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.HPU]
-    profiler = torch.profiler.profile(schedule=schedule,
-                                      activities=activities,
-                                      on_trace_ready=torch.profiler.tensorboard_trace_handler('.', use_gzip=True),
-                                      record_shapes=False,
-                                      with_stack=True)
-    return profiler
+    if on_trace_ready is None:
+        on_trace_ready = torch.profiler.tensorboard_trace_handler('.', use_gzip=True)
+    return torch.profiler.profiler.profile(schedule=schedule,
+                                           activities=activities,
+                                           on_trace_ready=on_trace_ready,
+                                           record_shapes=False,
+                                           with_stack=True)
