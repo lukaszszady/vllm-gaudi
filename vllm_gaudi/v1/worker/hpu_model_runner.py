@@ -7268,7 +7268,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
     def _generate_profiling(self, prompt_cfg, decode_cfg):
         steps = 3
-        profiler = setup_profiler(warmup=steps - 1, active=1, on_trace_ready=None)
+        profiler = setup_profiler(warmup=steps - 1, active=1, on_trace_ready=lambda _: None)
         if prompt_cfg and prompt_cfg not in self.bucketing_manager.prompt_buckets:
             self.bucketing_manager.prompt_buckets.insert(0, prompt_cfg)
         elif decode_cfg and decode_cfg not in self.bucketing_manager.decode_buckets:
@@ -7283,22 +7283,79 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._diag_log_step(profiler)
 
     def _diag_log_step(self, profiler):
-        # Dump the recorded step trace and its top-op table before the
+        # Diagnostic breakdown of the recorded step; runs before the
         # 'Finished profiling' exit.
-        rank = os.getenv('RANK') or str(os.getpid())
-        trace_dir = os.getenv('VLLM_PROFILE_DIR', '/root/results')
-        trace_path = os.path.join(trace_dir, f'diag_trace_rank{rank}.json')
+        import gzip
+
+        import json
+
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else os.getpid()
+        prefix = f"DIAG-PROF rank{rank}"
+
+        def export_trace(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            raw = path[:-3]
+            profiler.profiler.export_chrome_trace(raw)
+            with open(raw, 'rb') as fin, gzip.open(path, 'wb') as fout:
+                fout.writelines(fin)
+            os.remove(raw)
+            return path
+
+        trace_paths = []
+        if rank == 0 or rank in {int(r) for r in os.getenv('VLLM_PROFILE_RANKS', '').split(',') if r.strip()}:
+            path = os.path.join(os.getenv('VLLM_PROFILE_DIR', '/root/results'), f"diag_trace_rank{rank}.json.gz")
+            try:
+                trace_paths.append(export_trace(path))
+            except Exception as e:
+                logger.warning("%s: chrome trace export failed: %s", prefix, e)
         try:
-            os.makedirs(trace_dir, exist_ok=True)
-            profiler.profiler.export_chrome_trace(trace_path)
+            # the kineto light wrapper filters HPU events from key_averages,
+            # so device time is read from the raw kineto events
+            from torch.autograd import DeviceType
+            events = [e for e in profiler.profiler.kineto_results.events() if e.device_type() != DeviceType.CPU]
+            per_op = collections.Counter()
+            counts = collections.Counter()
+            total_ns = 0
+            for e in events:
+                total_ns += e.duration_ns()
+                per_op[e.name()] += e.duration_ns()
+                counts[e.name()] += 1
+            logger.info("%s: synthetic step device time total: %.0f us, events: %d (trace: %s)", prefix, total_ns / 1e3,
+                        len(events), trace_paths)
+            for name, ns in per_op.most_common(40):
+                pct = 100.0 * ns / total_ns if total_ns else 0.0
+                logger.info("%s: %.0f us %.1f%% x%d %s", prefix, ns / 1e3, pct, counts[name], name)
         except Exception as e:
-            logger.warning("DIAG-PROF: chrome trace export failed: %s", e)
-            trace_path = 'unavailable'
-        key_averages = profiler.key_averages()
-        device_us = sum(ev.self_device_time_total for ev in key_averages)
-        logger.info("DIAG-PROF: synthetic step self device time total: %.0f us (trace: %s)", device_us, trace_path)
-        logger.info("DIAG-PROF: top ops by self device time:\n%s",
-                    key_averages.table(sort_by='self_device_time_total', row_limit=40))
+            logger.warning("%s: raw kineto events unavailable, using the chrome trace instead: %s", prefix, e)
+            for path in trace_paths:
+                try:
+                    with gzip.open(path, 'rt') as f:
+                        trace_events = json.load(f)['traceEvents']
+                except Exception as ex:
+                    logger.warning("%s: cannot read chrome trace %s: %s", prefix, path, ex)
+                    continue
+                # CPU host streams carry the 'CPU' process_labels metadata
+                host_pids = {
+                    ev['pid']
+                    for ev in trace_events if ev.get('ph') == 'M' and ev.get('name') == 'process_labels'
+                    and isinstance(ev.get('args'), dict) and ev['args'].get('labels') == 'CPU'
+                }
+                per_op = collections.Counter()
+                counts = collections.Counter()
+                total_us = 0
+                for ev in trace_events:
+                    if ev.get('ph') != 'X' or ev.get('pid') in host_pids or ev.get('pid') == 0:
+                        continue
+                    total_us += ev.get('dur', 0)
+                    per_op[ev.get('name', '?')] += ev.get('dur', 0)
+                    counts[ev.get('name', '?')] += 1
+                logger.info("%s (chrome trace %s): synthetic step device time total: %.0f us, events: %d", prefix, path,
+                            total_us, sum(counts.values()))
+                for name, us in per_op.most_common(40):
+                    pct = 100.0 * us / total_us if total_us else 0.0
+                    logger.info("%s: %.0f us %.1f%% x%d %s", prefix, us, pct, counts[name], name)
+        logger.info("%s: top CPU ops:\n%s", prefix,
+                    profiler.key_averages().table(sort_by='self_cpu_time_total', row_limit=20))
 
     @staticmethod
     def _parse_profile_cfg(profile_cfg):
