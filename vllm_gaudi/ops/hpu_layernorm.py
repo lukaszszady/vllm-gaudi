@@ -12,6 +12,9 @@ class HPURMSNorm(RMSNorm):
         x: torch.Tensor,
         residual: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        if x.device.type != "hpu":
+            return RMSNorm.forward_native(self, x, residual)
+
         from vllm_gaudi.extension.kernels import rms_norm
         HPUFusedRMSNorm = rms_norm()
         if residual is not None:
@@ -33,6 +36,9 @@ class HPUGemmaRMSNorm(GemmaRMSNorm):
         x: torch.Tensor,
         residual: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        if x.device.type != "hpu":
+            return GemmaRMSNorm.forward_native(self, x, residual)
+
         from vllm_gaudi.extension.kernels import rms_norm
         HPUFusedRMSNorm = rms_norm()
         # Match GemmaRMSNorm.forward_native: add the offset in FP32.
