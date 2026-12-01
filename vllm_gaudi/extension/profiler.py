@@ -16,6 +16,7 @@ from typing import Any, List
 import psutil
 import torch
 import uuid
+from torch._C._profiler import ProfilerActivity
 from habana_frameworks.torch import torch
 
 from vllm_gaudi.extension.utils import is_fake_hpu
@@ -404,7 +405,7 @@ def setup_profiler(warmup, active, on_trace_ready=None):
     # torch 2.14 removed the use_cuda arg the Habana wrapper forwards, so
     # build the real profiler class directly.
     schedule = torch.profiler.schedule(wait=0, warmup=warmup, active=active, repeat=1)
-    activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.HPU]
+    activities = [ProfilerActivity.CPU, ProfilerActivity.HPU]
     if on_trace_ready is None:
         on_trace_ready = torch.profiler.tensorboard_trace_handler('.', use_gzip=True)
     return torch.profiler.profiler.profile(schedule=schedule,
