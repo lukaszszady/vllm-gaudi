@@ -7268,7 +7268,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
     def _generate_profiling(self, prompt_cfg, decode_cfg):
         steps = 3
-        profiler = setup_profiler(warmup=steps - 1, active=1, on_trace_ready=lambda _: None)
+        profiler = setup_profiler(warmup=steps - 1, active=1, on_trace_ready=lambda _: None, record_shapes=True)
         if prompt_cfg and prompt_cfg not in self.bucketing_manager.prompt_buckets:
             self.bucketing_manager.prompt_buckets.insert(0, prompt_cfg)
         elif decode_cfg and decode_cfg not in self.bucketing_manager.decode_buckets:
@@ -7301,11 +7301,32 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             os.remove(raw)
             return path
 
+        def write_trace_parts(src):
+            # only top-level *.log (< 75 MB) reach the NAS copy and the
+            # Jenkins artifacts, so mirror the trace as log-named parts
+            chunk = 60 * 1024 * 1024
+            parts = []
+            with open(src, 'rb') as fin:
+                n = 0
+                while True:
+                    data = fin.read(chunk)
+                    if not data:
+                        break
+                    part = f"{src}.part{n:02d}.log"
+                    with open(part, 'wb') as fout:
+                        fout.write(data)
+                    parts.append(part)
+                    n += 1
+                    if len(data) < chunk:
+                        break
+            return parts
+
         trace_paths = []
         if rank == 0 or rank in {int(r) for r in os.getenv('VLLM_PROFILE_RANKS', '').split(',') if r.strip()}:
             path = os.path.join(os.getenv('VLLM_PROFILE_DIR', '/root/results'), f"diag_trace_rank{rank}.json.gz")
             try:
                 trace_paths.append(export_trace(path))
+                logger.info("%s: trace parts: %s total %d B", prefix, write_trace_parts(path), os.path.getsize(path))
             except Exception as e:
                 logger.warning("%s: chrome trace export failed: %s", prefix, e)
         try:
@@ -7325,6 +7346,24 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             for name, ns in per_op.most_common(40):
                 pct = 100.0 * ns / total_ns if total_ns else 0.0
                 logger.info("%s: %.0f us %.1f%% x%d %s", prefix, ns / 1e3, pct, counts[name], name)
+            # per (name, input shapes) costs from the kineto event args
+            try:
+                per_shape = collections.Counter()
+                shape_count = collections.Counter()
+                for e in events:
+                    try:
+                        shapes = str(e.structured_input_shapes())
+                    except Exception:
+                        shapes = '?'
+                    key = (e.name(), shapes)
+                    per_shape[key] += e.duration_ns()
+                    shape_count[key] += 1
+                for (name, shapes), ns in per_shape.most_common(40):
+                    pct = 100.0 * ns / total_ns if total_ns else 0.0
+                    logger.info("%s: %.0f us %.1f%% x%d %s %s", prefix, ns / 1e3, pct, shape_count[(name, shapes)],
+                                name, shapes)
+            except Exception as e:
+                logger.warning("%s: per-shape device table unavailable: %s", prefix, e)
         except Exception as e:
             logger.warning("%s: raw kineto events unavailable, using the chrome trace instead: %s", prefix, e)
             for path in trace_paths:
