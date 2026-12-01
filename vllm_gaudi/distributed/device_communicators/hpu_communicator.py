@@ -57,7 +57,8 @@ class HpuCommunicator(DeviceCommunicatorBase):
         # FIXME(kzawora): this is a workaround for a bug in Habana PT bridge
         # occurring when PT_HPU_ENABLE_LAZY_COLLECTIVES=true env var is used
         # (which is required for tensor parallel HPUGraph inference)
-        htorch.core.mark_step()
+        if htorch.utils.internal.is_lazy():
+            htorch.core.mark_step()
         if torch.compiler.is_compiling() and self.device_group_name is not None:
             # Emit the ops dynamo would remap dist.all_reduce to, but skip the remap itself: it inlines
             # _functional_collectives, whose group resolution reads compile_on_one_rank from a ConfigModule
