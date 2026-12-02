@@ -57,6 +57,7 @@ class OnlineDefragmenter:
         self.req_blocks = {}
         self.fwd_mapping_table = []
         self.bwd_mapping_table = []
+        self.forward_mapping = None
         self.enabled = config.defrag
         self.graphed = with_default(config.VLLM_DEFRAG_WITH_GRAPHS, config.bridge_mode == 'eager')
         self.debug = init_debug_logger('defrag')
@@ -78,6 +79,8 @@ class OnlineDefragmenter:
         if len(self.fwd_mapping_table) <= block_id:
             self.fwd_mapping_table.extend(range(len(self.fwd_mapping_table), block_id + 1))
             self.bwd_mapping_table.extend(range(len(self.bwd_mapping_table), block_id + 1))
+            if self.forward_mapping is not None:
+                self.forward_mapping.extend([False] * (block_id + 1 - len(self.forward_mapping)))
 
     def get_ref_count(self, block_id):
         return self.used_blocks.get(block_id, 0)
@@ -112,7 +115,26 @@ class OnlineDefragmenter:
 
     def resolve_all(self, block_table_list: list[list[int]]) -> list[list[int]]:
         """ Apply block_id mapping for all values in list"""
-        return [[self.resolve(b) for b in bl] for bl in block_table_list]
+        if not self.enabled or self.forward_mapping is None:
+            # identity mapping for blocks under len(mapping) and pass-through
+            # for the rest
+            return block_table_list
+        n = len(self.fwd_mapping_table)
+        flags = self.forward_mapping
+        fwd_mapping = self.fwd_mapping_table
+        resolved = []
+        for row in block_table_list:
+            out_row = []
+            app = out_row.append
+            changed = False
+            for block_id in row:
+                if -n <= block_id < n and flags[block_id]:
+                    app(fwd_mapping[block_id])
+                    changed = True
+                else:
+                    app(block_id)
+            resolved.append(out_row if changed else row)
+        return resolved
 
     def unresolve(self, block_id: int) -> int:
         """ Reverse block_id mapping, i.e. find which original block_id was mapped to it"""
@@ -122,6 +144,10 @@ class OnlineDefragmenter:
         """ Update mapping tables so that orig_block is mapped to new_block"""
         self.fwd_mapping_table[orig_block] = new_block
         self.bwd_mapping_table[new_block] = orig_block
+        if self.forward_mapping is None:
+            # lazily build a flag per slot: 1 when the slot is remapped
+            self.forward_mapping = [False] * len(self.fwd_mapping_table)
+        self.forward_mapping[orig_block] = orig_block != new_block
 
     def update_state(self, new_blocks: dict[str, list[int]], finished_reqs: list[str]):
         """ Update internal state with new information """
