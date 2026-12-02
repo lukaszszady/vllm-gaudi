@@ -8,6 +8,8 @@ so results are unchanged. The scale lists stay as INC made them.
 
 Enabled with VLLM_HPU_MOE_STACKED_WEIGHTS=1 (default off).
 """
+import habana_frameworks.torch as htorch
+
 import torch
 
 from vllm_gaudi.extension.logger import logger as init_logger
@@ -81,6 +83,8 @@ def install(model: torch.nn.Module) -> int:
             continue
         if _eligible(op) is None:
             parent.moe_op = StackedFp8MoE(op)
+            # Releases the old per-expert storage in lazy mode.
+            htorch.core.mark_step()
             done += 1
     logger.info("Stacked FP8 MoE: %d ops with stacked weights", done)
     return done

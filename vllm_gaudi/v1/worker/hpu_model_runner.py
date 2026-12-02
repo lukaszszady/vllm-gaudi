@@ -6288,7 +6288,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     from vllm_gaudi.ops.fp8_stacked_moe import install as _install_stacked_moe
 
                     _install_stacked_moe(self.model)
-                    htorch.core.mark_step()
             self.inc_initialized_successfully = True
             self.model_memory_usage = m_inc.consumed_device_memory
             logger.info("Preparing model with INC took %.4f GB", self.model_memory_usage / float(2**30))
