@@ -78,22 +78,26 @@ class HpuErgoMoE(ergo_moe.ErgoMoE):
         # the all-reduce below runs in the TP group, which spans the whole EP group only without data parallelism
         assert moe_parallel_config.dp_size == 1, "Ergo on HPU does not support data parallelism"
         assert not self.is_sequence_parallel, "Ergo on HPU does not support sequence-parallel MoE"
-        assert self.experts.routed_experts.expert_map is None or self._linear_expert_map(), \
-            "Ergo on HPU needs a linear expert placement"
+        self.experts_min, self.experts_max = self._local_expert_range()
         self.moe_impl = gaudi_envs.VLLM_ERGO_MOE_IMPL
         assert self.moe_impl in ("fused", "dense"), f"VLLM_ERGO_MOE_IMPL must be fused or dense, got {self.moe_impl!r}"
 
-    def _linear_expert_map(self) -> bool:
-        local = self.experts.routed_experts.expert_map
-        owned = (local >= 0).nonzero().flatten()
-        return bool(torch.equal(owned, torch.arange(owned[0], owned[0] + owned.numel(), device=owned.device)))
+    def _local_expert_range(self) -> tuple[int, int]:
+        routed_experts = self.experts.routed_experts
+        expert_map = routed_experts.expert_map
+        if expert_map is None:
+            return 0, routed_experts.local_num_experts - 1
+        owned = (expert_map >= 0).nonzero().flatten()
+        assert owned.numel() > 0, "Ergo on HPU: this rank owns no experts"
+        first, last = int(owned[0]), int(owned[-1])
+        assert last - first + 1 == owned.numel(), "Ergo on HPU needs a contiguous local expert range"
+        return first, last
 
     def forward(self, x: torch.Tensor):
         shared = self._shared_expert(x)
         routed_experts = self.experts.routed_experts
         logits = x.float() @ self.gate_kernel.float().t()
         topk_weights, topk_ids = ergo_route(logits, self.router_bias, self.top_k, self.routed_scaling_factor)
-        experts_min = routed_experts.moe_config.ep_rank * routed_experts.local_num_experts
         emulate_mxfp8 = routed_experts.moe_config.qat_activation_key is not None
         if self.moe_impl == "fused":
             up, down, up_scale, down_scale, norm_scale = ergo_expert_views(routed_experts)
@@ -106,8 +110,8 @@ class HpuErgoMoE(ergo_moe.ErgoMoE):
                                     up_scale,
                                     down_scale,
                                     norm_scale,
-                                    experts_min,
-                                    experts_min + routed_experts.local_num_experts - 1,
+                                    self.experts_min,
+                                    self.experts_max,
                                     self.eps,
                                     chunk_size=ergo_moe_chunk_size(x.shape[0] * self.top_k, config.moe_chunk,
                                                                    config.moe_token_boundary),
@@ -122,7 +126,7 @@ class HpuErgoMoE(ergo_moe.ErgoMoE):
                                          routed_experts.w2_weight,
                                          routed_experts.w2_weight_scale,
                                          routed_experts.expert_output_norm_scale,
-                                         experts_min,
+                                         self.experts_min,
                                          self.eps,
                                          emulate_mxfp8=emulate_mxfp8)
         if routed_experts.moe_config.moe_parallel_config.ep_size > 1:

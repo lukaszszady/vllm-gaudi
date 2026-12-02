@@ -5,8 +5,9 @@ The HPU runner reads ``sliding_window`` and ``layer_types`` from the config when
 class is imported, so the fields are added here and this module is imported at plugin registration.
 
 ``ErgoForCausalLMConfig`` also appends a Triton strict-thinking logits processor, which the HPU runner rejects, so
-that hook is disabled.
+that processor is dropped.
 """
+from vllm_gaudi.extension.logger import logger
 
 
 def patch_ergo_config() -> None:
@@ -31,10 +32,22 @@ def patch_ergo_config() -> None:
 
 def patch_ergo_model_config() -> None:
     try:
-        from vllm.model_executor.models.config import ErgoForCausalLMConfig
+        from vllm.model_executor.models import config as models_config
     except ImportError:
         return
-    if getattr(ErgoForCausalLMConfig, "_hpu_no_logits_processor", False):
+    config_cls = getattr(models_config, "ErgoForCausalLMConfig", None)
+    if config_cls is None or getattr(config_cls, "_hpu_no_strict_thinking", False):
         return
-    ErgoForCausalLMConfig.verify_and_update_model_config = staticmethod(lambda model_config: None)
-    ErgoForCausalLMConfig._hpu_no_logits_processor = True
+    original = config_cls.verify_and_update_model_config
+    strict_thinking = models_config.ERGO_STRICT_THINKING
+
+    def verify_and_update_model_config(model_config) -> None:
+        had = strict_thinking in (model_config.logits_processors or [])
+        original(model_config)
+        processors = model_config.logits_processors or []
+        if strict_thinking in processors and not had:
+            model_config.logits_processors = [p for p in processors if p != strict_thinking] or None
+            logger().warning_once("Ergo strict thinking is not supported on HPU and is disabled.")
+
+    config_cls.verify_and_update_model_config = staticmethod(verify_and_update_model_config)
+    config_cls._hpu_no_strict_thinking = True

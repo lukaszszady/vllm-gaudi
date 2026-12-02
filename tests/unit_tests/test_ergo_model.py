@@ -138,27 +138,36 @@ def test_config_gets_the_sliding_window_fields():
     assert len(set(config.layer_types)) > 1
 
 
-def test_model_config_adds_no_logits_processor():
+def test_model_config_drops_only_strict_thinking():
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
     from vllm_gaudi.models.ergo_config import patch_ergo_model_config
 
     patch_ergo_model_config()
     patch_ergo_model_config()
+    hook = MODELS_CONFIG_MAP["ErgoForCausalLM"].verify_and_update_model_config
     model_config = types.SimpleNamespace(skip_tokenizer_init=False, tokenizer_mode="ergo", logits_processors=None)
-    MODELS_CONFIG_MAP["ErgoForCausalLM"].verify_and_update_model_config(model_config)
+    hook(model_config)
     assert not model_config.logits_processors
+    model_config.logits_processors = ["user.Proc"]
+    hook(model_config)
+    assert model_config.logits_processors == ["user.Proc"]
 
 
-def test_moe_expert_map_must_be_linear():
+def test_moe_local_expert_range_comes_from_the_map():
 
-    def moe_with(expert_map):
-        routed = types.SimpleNamespace(expert_map=torch.tensor(expert_map))
-        return types.SimpleNamespace(experts=types.SimpleNamespace(routed_experts=routed))
+    def range_for(expert_map, local_num_experts=2):
+        routed = types.SimpleNamespace(expert_map=None if expert_map is None else torch.tensor(expert_map),
+                                       local_num_experts=local_num_experts)
+        moe = types.SimpleNamespace(experts=types.SimpleNamespace(routed_experts=routed))
+        return ergo.HpuErgoMoE._local_expert_range(moe)
 
-    check = ergo.HpuErgoMoE._linear_expert_map
-    assert check(moe_with([-1, -1, 0, 1, -1]))
-    assert not check(moe_with([0, -1, 1, -1]))
+    assert range_for(None, 4) == (0, 3)
+    assert range_for([-1, -1, 0, 1, -1]) == (2, 3)
+    with pytest.raises(AssertionError, match="contiguous"):
+        range_for([0, -1, 1, -1])
+    with pytest.raises(AssertionError, match="owns no experts"):
+        range_for([-1, -1])
 
 
 @pytest.mark.parametrize("impl", ["fused", "dense"])
@@ -190,6 +199,8 @@ def test_moe_forward_selects_the_implementation(monkeypatch, impl):
                                    expert_output_norm_scale=None)
     moe = types.SimpleNamespace(moe_impl=impl,
                                 top_k=2,
+                                experts_min=2,
+                                experts_max=3,
                                 eps=1e-6,
                                 routed_scaling_factor=1.0,
                                 router_bias=torch.zeros(8),
