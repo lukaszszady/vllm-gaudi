@@ -3326,10 +3326,20 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_tokens_per_req = num_tokens_per_req + [0] * (padded_batch_size - num_decodes)
 
         block_tables_list = []
-        for i, n in enumerate(num_blocks):
-            seq_block_table = block_table_cpu_tensor[i, :n].tolist()
-            assert len(seq_block_table) == n
-            block_tables_list.extend([seq_block_table] * num_tokens)
+        max_blocks = max(num_blocks) if num_blocks else 0
+        # one C++ conversion over the whole batch once rows are wide enough
+        bulk = num_decodes >= 128 and num_decodes * max_blocks <= 65536
+        if bulk:
+            all_rows = block_table_cpu_tensor[:num_decodes, :max_blocks].tolist()
+            for i, n in enumerate(num_blocks):
+                seq_block_table = all_rows[i][:n]
+                assert len(seq_block_table) == n
+                block_tables_list.extend([seq_block_table] * num_tokens)
+        else:
+            for i, n in enumerate(num_blocks):
+                seq_block_table = block_table_cpu_tensor[i, :n].tolist()
+                assert len(seq_block_table) == n
+                block_tables_list.extend([seq_block_table] * num_tokens)
 
         ###################################
         # initialize positions with padding
