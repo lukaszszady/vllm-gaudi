@@ -25,6 +25,7 @@ from collections.abc import Sequence
 import torch
 
 _COMPILED: dict[str, Callable] = {}
+_SELECTORS: dict[tuple, tuple[torch.Tensor, ...]] = {}
 
 MXFP8_BLOCK = 32
 MXFP8_MAX = 448.0
@@ -76,6 +77,26 @@ def mxfp8_quant_dequant(x: torch.Tensor) -> torch.Tensor:
     return values.reshape(shape).to(x.dtype)
 
 
+def _mxfp4_selector(rows: int, cols: int, num_set: int, col: torch.Tensor,
+                    device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Packed MXFP4 [rows, cols / 2] with 1.0 at (r, col[r]) for r < num_set and 0 elsewhere, unit E8M0 scales."""
+    packed = torch.zeros(rows, cols // 2, dtype=torch.uint8)
+    r = torch.arange(num_set)
+    packed[r, col // 2] = (2 << (4 * (col % 2))).to(torch.uint8)  # E2M1 code of 1.0, low nibble = even column
+    scales = torch.full((rows, cols // MXFP8_BLOCK), 127, dtype=torch.uint8)
+    return packed.to(device), scales.to(device)
+
+
+def _intermediate_selectors(hidden: int, inter: int, device: torch.device) -> tuple[torch.Tensor, ...]:
+    key = (hidden, inter, str(device))
+    if key not in _SELECTORS:
+        cols = torch.arange(inter)
+        _SELECTORS[key] = (*_mxfp4_selector(hidden, inter, inter, cols, device),
+                           *_mxfp4_selector(inter, hidden, inter, cols, device),
+                           *_mxfp4_selector(inter, hidden, inter, torch.full_like(cols, inter), device))
+    return _SELECTORS[key]
+
+
 def ergo_expert_rmsnorm_weighted_sum(routes: torch.Tensor,
                                      topk_ids: torch.Tensor,
                                      topk_weights: torch.Tensor,
@@ -120,15 +141,21 @@ def ergo_mxfp4_moe(x: torch.Tensor,
                    chunk_size: int = 0,
                    total_experts: int = 0,
                    mxfp8_input: bool = True,
-                   op: Callable | None = None) -> torch.Tensor:
+                   op: Callable | None = None,
+                   mxfp8_intermediate: bool = False) -> torch.Tensor:
     """Per-rank partial Ergo routed-expert output [T, H] (before the cross-rank reduction).
 
     x [T, H]; topk_ids [T, K] GLOBAL expert ids; topk_weights [T, K] fp32, already scaled by
     ``routed_scaling_factor``; per local expert: ``up_list[e]`` packed uint8 [I, H / 2], ``down_list[e]``
     [H, I / 2] and their E8M0 scales [I, H / 32], [H, I / 32]; ``norm_scale`` [E_local, H]. ``experts_min`` /
     ``experts_max`` are the global ids of the first / last local expert. ``mxfp8_input`` rounds ``x`` to MXFP8
-    (``kMxfp8Dynamic`` QAT); the relu^2 output inside the op is not rounded. ``op`` defaults to
-    ``torch.ops.hpu.mixture_of_experts.mxfp4``.
+    (``kMxfp8Dynamic`` QAT); the relu^2 output inside the op is not rounded unless ``mxfp8_intermediate`` is set.
+    ``op`` defaults to ``torch.ops.hpu.mixture_of_experts.mxfp4``.
+
+    ``mxfp8_intermediate`` also rounds the relu^2 output to MXFP8 (both GEMM inputs, as upstream ``kMxfp8Dynamic``)
+    with two op calls and constant 0/1 MXFP4 weights shared by all experts: the first call keeps the up projection and
+    copies its relu^2 output into the first I columns (identity down weight), the second gets ``[mxfp8(h), 1, 0...]``
+    and computes ``relu(h) * 1`` before the real down weight. Needs H > I.
     """
     assert experts_max - experts_min + 1 == len(up_list) == norm_scale.shape[0]
     tokens, hidden = x.shape
@@ -141,7 +168,22 @@ def ergo_mxfp4_moe(x: torch.Tensor,
     up_list, down_list = tuple(up_list), tuple(down_list)
     up_scale_list, down_scale_list = tuple(up_scale_list), tuple(down_scale_list)
     fwd = op if op is not None else _default_op()
-    routes = fwd(rows, routing, ones, up_list, up_list, down_list, up_scale_list, up_scale_list, down_scale_list,
-                 block_size, "relu", experts_min, experts_max, chunk_size, total_experts)
+    if not mxfp8_intermediate:
+        routes = fwd(rows, routing, ones, up_list, up_list, down_list, up_scale_list, up_scale_list, down_scale_list,
+                     block_size, "relu", experts_min, experts_max, chunk_size, total_experts)
+    else:
+        inter = up_list[0].shape[0]
+        assert hidden > inter and inter % MXFP8_BLOCK == 0
+        eye, eye_s, take_h, take_h_s, take_one, take_one_s = _intermediate_selectors(hidden, inter, x.device)
+        n = len(up_list)
+        h = fwd(rows, routing, ones, up_list, up_list, (eye, ) * n, up_scale_list, up_scale_list, (eye_s, ) * n,
+                block_size, "relu", experts_min, experts_max, chunk_size, total_experts)
+        h = mxfp8_quant_dequant(h[:, :inter])
+        pad = torch.zeros(tokens * k, hidden - inter, dtype=x.dtype, device=x.device)
+        pad[:, 0] = 1
+        rows = torch.cat((h, pad), dim=-1)
+        routes = fwd(rows, routing, ones, (take_h, ) * n, (take_one, ) * n, down_list, (take_h_s, ) * n,
+                     (take_one_s, ) * n, down_scale_list, block_size, "relu", experts_min, experts_max, chunk_size,
+                     total_experts)
     return ergo_expert_rmsnorm_weighted_sum(routes.view(tokens, k, hidden), topk_ids, topk_weights, norm_scale,
                                             experts_min, eps, x.dtype)

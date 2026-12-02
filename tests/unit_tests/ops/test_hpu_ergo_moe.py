@@ -36,12 +36,12 @@ def _random_mxfp4(experts, rows, cols, g):
     return packed, scales
 
 
-def _problem(tokens, seed=0):
+def _problem(tokens, seed=0, hidden=HIDDEN, inter=INTER):
     g = torch.Generator().manual_seed(seed)
-    x = torch.randn(tokens, HIDDEN, generator=g).to(torch.bfloat16)
-    up, up_s = _random_mxfp4(EXPERTS, INTER, HIDDEN, g)
-    down, down_s = _random_mxfp4(EXPERTS, HIDDEN, INTER, g)
-    norm_scale = torch.rand(EXPERTS, HIDDEN, generator=g) + 0.5
+    x = torch.randn(tokens, hidden, generator=g).to(torch.bfloat16)
+    up, up_s = _random_mxfp4(EXPERTS, inter, hidden, g)
+    down, down_s = _random_mxfp4(EXPERTS, hidden, inter, g)
+    norm_scale = torch.rand(EXPERTS, hidden, generator=g) + 0.5
     ids = torch.stack([torch.randperm(EXPERTS, generator=g)[:TOPK] for _ in range(tokens)])
     weights = torch.rand(tokens, TOPK, generator=g) * 2.8
     return x, ids, weights, up, up_s, down, down_s, norm_scale
@@ -81,7 +81,7 @@ def _upstream_mxfp8(x):
     return ((blocks / descale).to(torch.float8_e4m3fn).float() * descale).view(x.shape).to(x.dtype)
 
 
-def ergo_moe_reference(x, topk_ids, topk_weights, up, down, norm_scale, experts_min, eps):
+def ergo_moe_reference(x, topk_ids, topk_weights, up, down, norm_scale, experts_min, eps, mxfp8_intermediate=False):
     """Naive per-route reference on dequantized weights: up [E_local, I, H], down [E_local, H, I] in ``x.dtype``."""
     tokens, k = topk_ids.shape
     num_local = up.shape[0]
@@ -93,13 +93,14 @@ def ergo_moe_reference(x, topk_ids, topk_weights, up, down, norm_scale, experts_
                 continue
             h = (x[t] @ up[e].t()).float()
             h = torch.relu(h).square().to(x.dtype)
+            h = _upstream_mxfp8(h) if mxfp8_intermediate else h
             y = (h @ down[e].t()).float()
             y = y * torch.rsqrt(y.square().mean() + eps) * norm_scale[e].float()
             out[t] += y.to(x.dtype).float() * topk_weights[t, slot].float()
     return out.to(x.dtype)
 
 
-def _run(x, ids, weights, up, up_s, down, down_s, norm_scale, lo, hi, op, mxfp8_input=True):
+def _run(x, ids, weights, up, up_s, down, down_s, norm_scale, lo, hi, op, mxfp8_input=True, mxfp8_intermediate=False):
     sl = slice(lo, hi + 1)
     return ergo.ergo_mxfp4_moe(x,
                                ids,
@@ -113,14 +114,15 @@ def _run(x, ids, weights, up, up_s, down, down_s, norm_scale, lo, hi, op, mxfp8_
                                hi,
                                EPS,
                                mxfp8_input=mxfp8_input,
-                               op=op)
+                               op=op,
+                               mxfp8_intermediate=mxfp8_intermediate)
 
 
-def _reference(x, ids, weights, up, up_s, down, down_s, norm_scale, lo, hi, mxfp8_input=True):
+def _reference(x, ids, weights, up, up_s, down, down_s, norm_scale, lo, hi, mxfp8_input=True, mxfp8_intermediate=False):
     sl = slice(lo, hi + 1)
     x = _upstream_mxfp8(x) if mxfp8_input else x
     return ergo_moe_reference(x, ids, weights, situ.dequant_mxfp4(up[sl], up_s[sl]),
-                              situ.dequant_mxfp4(down[sl], down_s[sl]), norm_scale[sl], lo, EPS)
+                              situ.dequant_mxfp4(down[sl], down_s[sl]), norm_scale[sl], lo, EPS, mxfp8_intermediate)
 
 
 def test_relu_times_input_is_relu_squared_in_bf16():
@@ -266,3 +268,56 @@ def test_rejects_inconsistent_expert_range():
                             3,
                             EPS,
                             op=_OpEmulator())
+
+
+WIDE_HIDDEN, NARROW_INTER = 128, 64
+
+
+@pytest.mark.parametrize("lo, hi", [(0, EXPERTS - 1), (2, 5)])
+@pytest.mark.parametrize("mxfp8_intermediate", [True, False])
+def test_mxfp8_intermediate_is_bit_exact_with_two_sided_rounding(mxfp8_intermediate, lo, hi):
+    problem = _problem(5, seed=4, hidden=WIDE_HIDDEN, inter=NARROW_INTER)
+    op = _OpEmulator()
+    out = _run(*problem, lo, hi, op, mxfp8_intermediate=mxfp8_intermediate)
+    assert torch.equal(out, _reference(*problem, lo, hi, mxfp8_intermediate=mxfp8_intermediate))
+    assert not torch.equal(out, _reference(*problem, lo, hi, mxfp8_intermediate=not mxfp8_intermediate))
+    assert len(op.calls) == (2 if mxfp8_intermediate else 1)
+
+
+def test_mxfp8_intermediate_selectors_are_shared_and_exact():
+    x, ids, weights, up, up_s, down, down_s, norm_scale = _problem(2, hidden=WIDE_HIDDEN, inter=NARROW_INTER)
+    op = _OpEmulator()
+    _run(x, ids, weights, up, up_s, down, down_s, norm_scale, 0, EXPERTS - 1, op, mxfp8_intermediate=True)
+    first, second = op.calls
+    assert first["w1"] is first["w2"] and all(w is first["w3"][0] for w in first["w3"])
+    assert all(w is second["w1"][0] for w in second["w1"]) and all(w is second["w2"][0] for w in second["w2"])
+    eye = situ.dequant_mxfp4(first["w3"][0], torch.full((WIDE_HIDDEN, NARROW_INTER // 32), 127, dtype=torch.uint8))
+    assert torch.equal(eye.float(), torch.eye(WIDE_HIDDEN, NARROW_INTER))
+    take_h = situ.dequant_mxfp4(second["w1"][0], second["s1"][0]).float()
+    take_one = situ.dequant_mxfp4(second["w2"][0], second["s2"][0]).float()
+    assert torch.equal(take_h, torch.eye(NARROW_INTER, WIDE_HIDDEN))
+    assert torch.equal(take_one,
+                       torch.nn.functional.one_hot(torch.full((NARROW_INTER, ), NARROW_INTER), WIDE_HIDDEN).float())
+
+
+def test_mxfp8_intermediate_needs_hidden_wider_than_intermediate():
+    with pytest.raises(AssertionError):
+        _run(*_problem(2), 0, EXPERTS - 1, _OpEmulator(), mxfp8_intermediate=True)
+
+
+def test_mxfp8_intermediate_is_off_by_default():
+    x, ids, weights, up, up_s, down, down_s, norm_scale = _problem(2, hidden=WIDE_HIDDEN, inter=NARROW_INTER)
+    op = _OpEmulator()
+    ergo.ergo_mxfp4_moe(x,
+                        ids,
+                        weights,
+                        list(up),
+                        list(down),
+                        list(up_s),
+                        list(down_s),
+                        norm_scale,
+                        0,
+                        EXPERTS - 1,
+                        EPS,
+                        op=op)
+    assert len(op.calls) == 1 and all(torch.equal(a, b) for a, b in zip(op.calls[0]["w3"], down))
