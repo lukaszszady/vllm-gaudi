@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fewer graph inputs for the MoE op of an INC-converted FP8 model.
+"""Stack the per-expert FP8 MoE weights of an INC-converted model to cut the
+graph inputs of the fused-MoE op.
 
-INC's PatchedVllmMixtureOfExpertsOp passes one fp8 weight tensor per expert to the fused-MoE op,
-so the weights alone are 2 * num_experts graph inputs per MoE layer. Stacking the weights of each
-kind into one buffer and unbinding inside the graph makes them 2 inputs that are the same memory,
-so results are unchanged. The scale lists stay as INC made them.
-
-Enabled with VLLM_HPU_MOE_STACKED_WEIGHTS=1 (default off).
+INC passes one weight tensor per expert; here the weights of each kind are
+one buffer unbound inside the graph. The memory is the same and the scale
+lists stay as INC made them. Enabled with VLLM_HPU_MOE_STACKED_WEIGHTS=1
+(default off).
 """
 import habana_frameworks.torch as htorch
 
@@ -27,8 +26,7 @@ class StackedFp8MoE(torch.nn.Module):
         w3 = [op.w2_list[i].weight.data for i in range(n)]
         self.register_buffer("w12", torch.stack(w12), persistent=False)
         self.register_buffer("w3", torch.stack(w3), persistent=False)
-        # The patched per-expert modules keep working (and INC's own forward with them), now as
-        # views of the stacked tensors.
+        # The patched per-expert modules now hold views of the stacked buffers.
         for i in range(n):
             op.w13_list[i].weight = torch.nn.Parameter(self.w12[i], requires_grad=False)
             op.w2_list[i].weight = torch.nn.Parameter(self.w3[i], requires_grad=False)

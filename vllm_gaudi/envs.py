@@ -117,9 +117,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HPU_MOE_GATHER_VERIFY":
     lambda: os.environ.get("VLLM_HPU_MOE_GATHER_VERIFY", "0").lower() in ("1", "true"),
 
-    # Stack the per-expert FP8 MoE weights of INC-converted models into one buffer
-    # per kind and unbind inside the graph, so the weights are 2 graph inputs per
-    # MoE layer instead of 2 * num_experts.
+    # Stack the per-expert FP8 MoE weights of INC-converted models into one buffer per kind.
     "VLLM_HPU_MOE_STACKED_WEIGHTS":
     lambda: os.environ.get("VLLM_HPU_MOE_STACKED_WEIGHTS", "0").lower() in ("1", "true"),
 
