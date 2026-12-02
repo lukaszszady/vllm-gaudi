@@ -6284,6 +6284,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     htorch.core.mark_step()
                 if not disable_mark_scales_as_const:
                     htcore.hpu_initialize(self.model, mark_only_scales_as_const=True)
+                if gaudi_envs.VLLM_HPU_MOE_STACKED_WEIGHTS and not is_fake_hpu():
+                    from vllm_gaudi.ops.fp8_stacked_moe import install as _install_stacked_moe
+
+                    _install_stacked_moe(self.model)
             self.inc_initialized_successfully = True
             self.model_memory_usage = m_inc.consumed_device_memory
             logger.info("Preparing model with INC took %.4f GB", self.model_memory_usage / float(2**30))

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     VLLM_HPU_MOE_GATHER: bool = False
     VLLM_HPU_MOE_GATHER_RATIO: float = 0.4
     VLLM_HPU_MOE_GATHER_VERIFY: bool = False
+    VLLM_HPU_MOE_STACKED_WEIGHTS: bool = False
     VLLM_COMPACT_GDN: bool = False
     HPU_KIMI_SITU_IMPL: str = "exact"
     HPU_KIMI_VIT_DP: bool = False
@@ -115,6 +116,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     lambda: float(os.environ.get("VLLM_HPU_MOE_GATHER_RATIO", "0.4")),
     "VLLM_HPU_MOE_GATHER_VERIFY":
     lambda: os.environ.get("VLLM_HPU_MOE_GATHER_VERIFY", "0").lower() in ("1", "true"),
+
+    # Stack the per-expert FP8 MoE weights of INC-converted models into one buffer
+    # per kind and unbind inside the graph, so the weights are 2 graph inputs per
+    # MoE layer instead of 2 * num_experts.
+    "VLLM_HPU_MOE_STACKED_WEIGHTS":
+    lambda: os.environ.get("VLLM_HPU_MOE_STACKED_WEIGHTS", "0").lower() in ("1", "true"),
 
     # Use the compact recurrent-state (conv/ssm) layout for gated delta net
     # models. The model runner auto-detects and sets this during init, so read
