@@ -5293,9 +5293,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 hs = hs.squeeze(0)  # [seq_len, hidden_dim]
             prompt_hidden_states = hs[:num_logits]
             if self.lora_config:
-                # Rows belong to this request only, so the active mask must
-                # carry exactly their LoRA one-hot (the sampling mask is
-                # per-request, not per-row).
+                # Prompt-logprob rows are this request's only; activate its LoRA id on exactly them.
                 lora_id = request.lora_request.lora_int_id if request.lora_request else 0
                 LoraMask.setLoraMask(self._lora_rows_mask([lora_id], [num_logits]))
             logits = self.model.compute_logits(prompt_hidden_states)

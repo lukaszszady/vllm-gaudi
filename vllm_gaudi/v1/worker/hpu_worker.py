@@ -783,11 +783,7 @@ class HPUWorker(WorkerBase):
         if (has_attn and has_standard_mamba
                 and self.model_runner.use_naive_mamba_cache_sharing  # type: ignore[union-attr]
                 and not self.model_runner.use_hybrid_cache):  # type: ignore[union-attr]
-            # Standard Mamba + ATN hybrids (e.g. Granite, Jamba): the
-            # naive_mamba_cache_sharing path allocates an independent tensor
-            # per layer, while the engine sizes blocks assuming the layers of
-            # different groups share tensors. Scale the budget by the ratio of
-            # the engine's bytes per block to the bytes this worker allocates.
+            # Mamba + ATN hybrids: budget assumes shared mamba tensors; worker allocates them per layer.
             from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
             from vllm.v1.core.kv_cache_planning import (get_kv_cache_groups_from_builder,
                                                         _pool_bytes_per_block_from_builder)

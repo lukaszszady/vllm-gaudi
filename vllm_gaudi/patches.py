@@ -405,25 +405,20 @@ def _patch_granite_hybrid_layer_types() -> None:
     layer_types["linear_attention"] = layer_types["mamba"]
 
 
-_UPSTREAM_MAMBA_BIND_KV_CACHE = None
-
-
 def _hpu_mamba_bind_kv_cache(self, kv_cache) -> None:
-    """Store the HPU per-layer Mamba cache tuple; packed pages go through
-    upstream.
+    """Store the HPU per-layer Mamba state tuple.
 
-    ``HPUModelRunner.initialize_kv_cache`` stores a tuple/list of per-state
-    tensors for MambaSpec layers; its ``bind_kv_cache`` never receives a
-    packed ``[B, 1, 1, C]`` page (which upstream unpacks with
-    ``.squeeze(dim=(1, 2))``).
+    ``HPUModelRunner.initialize_kv_cache`` only ever binds a pre-split
+    per-state tuple for MambaSpec layers, never a packed ``[B, 1, 1, C]``
+    page (the layout upstream unpacks with ``.squeeze(dim=(1, 2))``).
 
     Upstream ref: https://github.com/vllm-project/vllm/pull/44456
     """
-    if isinstance(kv_cache, (tuple, list)):
-        self.kv_cache = tuple(kv_cache)
-    else:
-        assert _UPSTREAM_MAMBA_BIND_KV_CACHE is not None, "installed before use"
-        _UPSTREAM_MAMBA_BIND_KV_CACHE(self, kv_cache)
+    assert isinstance(
+        kv_cache,
+        (tuple,
+         list)), (f"HPU MambaBase.bind_kv_cache expects a pre-split state sequence, got {type(kv_cache).__name__}")
+    self.kv_cache = tuple(kv_cache)
 
 
 def _patch_mamba_bind_kv_cache() -> None:
@@ -444,8 +439,6 @@ def _patch_mamba_bind_kv_cache() -> None:
     if upstream is _hpu_mamba_bind_kv_cache:
         return  # Already installed (idempotent within this process).
 
-    global _UPSTREAM_MAMBA_BIND_KV_CACHE
-    _UPSTREAM_MAMBA_BIND_KV_CACHE = upstream
     MambaBase.bind_kv_cache = _hpu_mamba_bind_kv_cache
 
 
