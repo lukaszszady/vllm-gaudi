@@ -1918,6 +1918,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self._real_decode_rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else os.getpid()
             logger.info("DIAG real decode rank%d: steps %d..%d of serving will be profiled", self._real_decode_rank,
                         self._real_decode_start, self._real_decode_start + self._real_decode_count - 1)
+        self._real_decode_sync = os.environ.get("VLLM_DIAG_REAL_DECODE_SYNC", "1") != "0"
+        self._diag_step_timing = os.environ.get("VLLM_DIAG_STEP_TIMING", "0") == "1"
         # WA for chunked attention support
         self.model_has_chunked_attention = False
         self.is_causal = False
@@ -5589,6 +5591,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         warmup_mode = self.warmup_mode
         self.scheduler_output = None
         self.warmup_mode = False
+        diag_step_t0 = time.perf_counter() if self._diag_step_timing and not warmup_mode else 0.0
 
         # NOTE(kzawora): Since scheduler doesn't differentiate between prefills
         # and decodes, we must handle mixed batches. In _update_states we make
@@ -6164,12 +6167,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             invalid_block_ids = self.get_kv_load_errors()
 
         if self._real_decode_profiler is not None:
-            torch.hpu.synchronize()
+            if self._real_decode_sync:
+                torch.hpu.synchronize()
             wall_ms = (time.perf_counter() - self._real_decode_wall_start) * 1000
             self._real_decode_profiler.step()
             logger.info("DIAG real decode step %d: host_ms=%.3f bs=%d", self._real_decode_step - 1, wall_ms, num_reqs)
             if self._real_decode_step >= self._real_decode_start + self._real_decode_count:
                 self._real_decode_finish()
+
+        if diag_step_t0:
+            self._log_diag_step(pd_info, diag_step_t0)
 
         if self.use_async_scheduling:
             assert_output_rows(all_req_ids, len(postprocessed_sampled_token_ids), req_ids_output_copy)
@@ -7267,6 +7274,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 logger.warning("Cleanup after a failed dummy step failed", exc_info=True)
             raise
         self.execute_model(cleanup, warmup_mode=True)
+
+    def _log_diag_step(self, pd_info, t0):
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        if rank != 0:
+            return
+        kind = "decode" if not pd_info.prompt_req_ids else ("prefill" if not pd_info.decode_req_ids else "mixed")
+        logger.info("DIAG step t=%.3f kind=%s bs=%d prefill_tokens=%d host_ms=%.3f",
+                    time.perf_counter() * 1e3, kind,
+                    len(pd_info.decode_req_ids) + len(pd_info.prompt_req_ids), sum(pd_info.prompt_scheduled_tokens),
+                    (time.perf_counter() - t0) * 1e3)
 
     def _real_decode_finish(self):
         profiler = self._real_decode_profiler
