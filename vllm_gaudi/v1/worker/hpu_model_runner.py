@@ -3327,8 +3327,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         block_tables_list = []
         max_blocks = max(num_blocks) if num_blocks else 0
-        # one C++ conversion over the whole batch once rows are wide enough
-        bulk = num_decodes >= 128 and num_decodes * max_blocks <= 65536
+        # single conversion for the whole batch while the slice stays small
+        bulk = num_decodes >= 4 and num_decodes * max_blocks <= 65536
         if bulk:
             all_rows = block_table_cpu_tensor[:num_decodes, :max_blocks].tolist()
             for i, n in enumerate(num_blocks):
