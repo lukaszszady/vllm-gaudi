@@ -72,7 +72,34 @@ class _OpEmulator:
         return out.to(x.dtype)
 
 
-def _run(x, ids, weights, up, up_s, down, down_s, norm_scale, lo, hi, op):
+def _upstream_mxfp8(x):
+    """vLLM ``_mxfp8_e4m3_quantize_torch`` followed by dequantization."""
+    blocks = x.float().view(*x.shape[:-1], -1, 32)
+    amax = blocks.abs().amax(dim=-1).clamp(min=torch.finfo(torch.float32).tiny)
+    biased = (torch.ceil(torch.log2(amax / torch.finfo(torch.float8_e4m3fn).max)) + 127.0).clamp(0, 254)
+    descale = torch.exp2(biased - 127.0).unsqueeze(-1)
+    return ((blocks / descale).to(torch.float8_e4m3fn).float() * descale).view(x.shape).to(x.dtype)
+
+
+def ergo_moe_reference(x, topk_ids, topk_weights, up, down, norm_scale, experts_min, eps):
+    """Naive per-route reference on dequantized weights: up [E_local, I, H], down [E_local, H, I] in ``x.dtype``."""
+    tokens, k = topk_ids.shape
+    num_local = up.shape[0]
+    out = torch.zeros(tokens, x.shape[-1], dtype=torch.float32, device=x.device)
+    for t in range(tokens):
+        for slot in range(k):
+            e = int(topk_ids[t, slot]) - experts_min
+            if not 0 <= e < num_local:
+                continue
+            h = (x[t] @ up[e].t()).float()
+            h = torch.relu(h).square().to(x.dtype)
+            y = (h @ down[e].t()).float()
+            y = y * torch.rsqrt(y.square().mean() + eps) * norm_scale[e].float()
+            out[t] += y.to(x.dtype).float() * topk_weights[t, slot].float()
+    return out.to(x.dtype)
+
+
+def _run(x, ids, weights, up, up_s, down, down_s, norm_scale, lo, hi, op, mxfp8_input=True):
     sl = slice(lo, hi + 1)
     return ergo.ergo_mxfp4_moe(x,
                                ids,
@@ -85,13 +112,15 @@ def _run(x, ids, weights, up, up_s, down, down_s, norm_scale, lo, hi, op):
                                lo,
                                hi,
                                EPS,
+                               mxfp8_input=mxfp8_input,
                                op=op)
 
 
-def _reference(x, ids, weights, up, up_s, down, down_s, norm_scale, lo, hi):
+def _reference(x, ids, weights, up, up_s, down, down_s, norm_scale, lo, hi, mxfp8_input=True):
     sl = slice(lo, hi + 1)
-    return ergo.ergo_moe_reference(x, ids, weights, situ.dequant_mxfp4(up[sl], up_s[sl]),
-                                   situ.dequant_mxfp4(down[sl], down_s[sl]), norm_scale[sl], lo, EPS)
+    x = _upstream_mxfp8(x) if mxfp8_input else x
+    return ergo_moe_reference(x, ids, weights, situ.dequant_mxfp4(up[sl], up_s[sl]),
+                              situ.dequant_mxfp4(down[sl], down_s[sl]), norm_scale[sl], lo, EPS)
 
 
 def test_relu_times_input_is_relu_squared_in_bf16():
@@ -100,12 +129,13 @@ def test_relu_times_input_is_relu_squared_in_bf16():
     assert torch.equal((torch.relu(a.float()) * a.float()).to(a.dtype), torch.relu(a.float()).square().to(a.dtype))
 
 
+@pytest.mark.parametrize("mxfp8_input", [True, False])
 @pytest.mark.parametrize("tokens", [1, 5])
-def test_matches_naive_reference(tokens):
+def test_matches_naive_reference(tokens, mxfp8_input):
     problem = _problem(tokens)
     op = _OpEmulator()
-    out = _run(*problem, 0, EXPERTS - 1, op)
-    ref = _reference(*problem, 0, EXPERTS - 1)
+    out = _run(*problem, 0, EXPERTS - 1, op, mxfp8_input)
+    ref = _reference(*problem, 0, EXPERTS - 1, mxfp8_input)
     assert out.shape == (tokens, HIDDEN) and out.dtype == torch.bfloat16
     torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
     call = op.calls[0]
@@ -145,3 +175,94 @@ def test_routes_to_remote_experts_are_skipped():
     torch.testing.assert_close(out[0].float(), normed[0, 0] + normed[0, 1], rtol=1e-2, atol=1e-2)
     assert torch.count_nonzero(out[1]) == 0
     torch.testing.assert_close(out[2].float(), normed[2, 0], rtol=1e-2, atol=1e-2)
+
+
+def test_remote_rows_with_inf_or_nan_do_not_leak():
+    routes = torch.randn(2, 2, 8).to(torch.bfloat16)
+    routes[0, 1] = float("inf")
+    routes[1, 0] = float("nan")
+    ids = torch.tensor([[4, 9], [0, 5]])
+    out = ergo.ergo_expert_rmsnorm_weighted_sum(routes, ids, torch.ones(2, 2), torch.ones(2, 8), 4, EPS)
+    y = routes.float()
+    normed = (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + EPS)).to(torch.bfloat16).float()
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out[0].float(), normed[0, 0], rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(out[1].float(), normed[1, 1], rtol=1e-2, atol=1e-2)
+
+
+def test_route_rounded_to_routes_dtype_and_fp32_weights():
+    g = torch.Generator().manual_seed(7)
+    routes = torch.randn(4, 2, 32, generator=g).to(torch.bfloat16)
+    ids = torch.tensor([[0, 1], [1, 0], [0, 0], [1, 1]])
+    weights = 1.0 + torch.rand(4, 2, generator=g) * 2**-9  # not representable in bf16
+    scale = torch.rand(2, 32, generator=g) + 0.5
+    out = ergo.ergo_expert_rmsnorm_weighted_sum(routes, ids, weights, scale, 0, EPS, torch.float32)
+    expected = torch.zeros(4, 32)
+    for slot in range(2):
+        y = routes[:, slot].float()
+        y = (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + EPS) * scale[ids[:, slot]]).to(torch.bfloat16)
+        expected = expected + y.float() * weights[:, slot:slot + 1]
+    assert torch.equal(out, expected)
+
+
+def test_mxfp8_matches_upstream_rounding():
+    g = torch.Generator().manual_seed(11)
+    x = torch.randn(6, 128, generator=g) * torch.logspace(-30, 30, 6).unsqueeze(-1)
+    x[0, :32] = 0.0
+    x[1, 32:64] = 1e-40
+    x[2, :4] = torch.tensor([448.0, -448.0, 449.0, 1e-3])
+    for dtype in (torch.float32, torch.bfloat16):
+        xd = x.to(dtype)
+        out = ergo.mxfp8_quant_dequant(xd)
+        assert out.dtype == dtype
+        assert torch.equal(out, _upstream_mxfp8(xd))
+    # one E8M0 scale per 32: a block at the e4m3 max keeps its exact e4m3 values, a 1 next to 2**20 underflows
+    block = torch.tensor([448.0, 1.0, -0.5] + [0.0] * 29)
+    torch.testing.assert_close(ergo.mxfp8_quant_dequant(block.unsqueeze(0))[0], block, rtol=0, atol=0)
+    big = torch.tensor([2.0**20, 1.0] + [0.0] * 30)
+    assert ergo.mxfp8_quant_dequant(big.unsqueeze(0))[0, 1] == 0.0
+
+
+@pytest.mark.parametrize("mxfp8_input", [True, False])
+def test_mxfp8_input_is_applied_before_the_op(mxfp8_input):
+    x, ids, weights, up, up_s, down, down_s, norm_scale = _problem(3, seed=2)
+    seen = []
+
+    def op(rows, *args):
+        seen.append(rows)
+        return torch.zeros_like(rows)
+
+    _run(x, ids, weights, up, up_s, down, down_s, norm_scale, 0, EXPERTS - 1, op, mxfp8_input)
+    expected = _upstream_mxfp8(x) if mxfp8_input else x
+    assert torch.equal(seen[0], expected.repeat_interleave(TOPK, dim=0))
+    assert mxfp8_input != torch.equal(seen[0], x.repeat_interleave(TOPK, dim=0))
+
+
+def test_rejects_inconsistent_expert_range():
+    x, ids, weights, up, up_s, down, down_s, norm_scale = _problem(2)
+    with pytest.raises(AssertionError):
+        ergo.ergo_mxfp4_moe(x,
+                            ids,
+                            weights,
+                            list(up[:4]),
+                            list(down[:4]),
+                            list(up_s[:4]),
+                            list(down_s[:4]),
+                            norm_scale[:4],
+                            0,
+                            4,
+                            EPS,
+                            op=_OpEmulator())
+    with pytest.raises(AssertionError):
+        ergo.ergo_mxfp4_moe(x,
+                            ids,
+                            weights,
+                            list(up[:4]),
+                            list(down[:4]),
+                            list(up_s[:4]),
+                            list(down_s[:4]),
+                            norm_scale[:3],
+                            0,
+                            3,
+                            EPS,
+                            op=_OpEmulator())

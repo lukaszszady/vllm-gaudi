@@ -12,6 +12,9 @@ The MXFP4 op has no non-gated mode and returns only the reduced sum, so:
   and ``activation="relu"``: ``relu(a) * a == relu(a) ** 2``;
 * every (token, slot) route becomes its own top-1 row (``x`` repeated K times, routing weight 1), so the op output
   holds the unreduced expert output of each route; the norm and the weighted sum run afterwards.
+
+Experts are placed linearly: a rank owns the contiguous global ids ``experts_min .. experts_max`` (no expert map,
+no EPLB).
 """
 
 from __future__ import annotations
@@ -22,6 +25,9 @@ from collections.abc import Sequence
 import torch
 
 _COMPILED: dict[str, Callable] = {}
+
+MXFP8_BLOCK = 32
+MXFP8_MAX = 448.0
 
 
 def _mxfp4_moe_fwd(hidden_states, expert_routing_table, router_weights, w1_list, w2_list, w3_list, d_scale_w1,
@@ -56,6 +62,20 @@ def _default_op() -> Callable:
     return _COMPILED["mxfp4"]
 
 
+def mxfp8_quant_dequant(x: torch.Tensor) -> torch.Tensor:
+    """Round ``x`` to MXFP8 values (E4M3 elements, one E8M0 scale per 32 along the last dim), in ``x.dtype``.
+
+    Same rounding as vLLM's ``kMxfp8Dynamic`` quantization: biased exponent ``ceil(log2(amax / 448)) + 127``
+    clamped to [0, 254], elements scaled by the reciprocal power of two.
+    """
+    shape = x.shape
+    blocks = x.float().reshape(*shape[:-1], shape[-1] // MXFP8_BLOCK, MXFP8_BLOCK)
+    amax = blocks.abs().amax(dim=-1, keepdim=True).clamp(min=torch.finfo(torch.float32).tiny)
+    exponent = torch.ceil(torch.log2(amax / MXFP8_MAX)).clamp(-127.0, 127.0)
+    values = (blocks * torch.exp2(-exponent)).to(torch.float8_e4m3fn).float() * torch.exp2(exponent)
+    return values.reshape(shape).to(x.dtype)
+
+
 def ergo_expert_rmsnorm_weighted_sum(routes: torch.Tensor,
                                      topk_ids: torch.Tensor,
                                      topk_weights: torch.Tensor,
@@ -66,20 +86,21 @@ def ergo_expert_rmsnorm_weighted_sum(routes: torch.Tensor,
     """routes [T, K, H] (expert output of each route) -> [T, H] partial sum over the routes to local experts.
 
     ``norm_scale`` [E_local, H] belongs to experts ``experts_min .. experts_min + E_local - 1``; routes to other
-    experts are skipped. The normalized route is rounded to ``routes.dtype`` before the fp32 weighted sum.
+    experts are zeroed row-wise. The normalized route is rounded to ``routes.dtype`` before the fp32 weighted sum.
     """
     tokens, k, hidden = routes.shape
     num_local = norm_scale.shape[0]
     local = topk_ids.long() - experts_min
     in_range = (local >= 0) & (local < num_local)
     safe = torch.where(in_range, local, torch.zeros_like(local))
-    weights = torch.where(in_range, topk_weights.float(), torch.zeros_like(topk_weights, dtype=torch.float32))
+    weights = topk_weights.float()
     scale = norm_scale.float()
     acc = torch.zeros(tokens, hidden, dtype=torch.float32, device=routes.device)
     for slot in range(k):
         y = routes[:, slot].float()
         y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps)
         y = (y * scale.index_select(0, safe[:, slot])).to(routes.dtype)
+        y = torch.where(in_range[:, slot:slot + 1], y, torch.zeros_like(y))
         acc = acc + y.float() * weights[:, slot:slot + 1]
     return acc.to(out_dtype or routes.dtype)
 
@@ -98,16 +119,22 @@ def ergo_mxfp4_moe(x: torch.Tensor,
                    block_size: int = 32,
                    chunk_size: int = 0,
                    total_experts: int = 0,
+                   mxfp8_input: bool = True,
                    op: Callable | None = None) -> torch.Tensor:
     """Per-rank partial Ergo routed-expert output [T, H] (before the cross-rank reduction).
 
-    x [T, H]; topk_ids / topk_weights [T, K] with GLOBAL expert ids (weights already include the routed scaling
-    factor); per local expert: ``up_list[e]`` packed uint8 [I, H / 2], ``down_list[e]`` [H, I / 2] and their E8M0
-    scales [I, H / 32], [H, I / 32]; ``norm_scale`` [E_local, H]. ``experts_min`` / ``experts_max`` are the global
-    ids of the first / last local expert. ``op`` defaults to ``torch.ops.hpu.mixture_of_experts.mxfp4``.
+    x [T, H]; topk_ids [T, K] GLOBAL expert ids; topk_weights [T, K] fp32, already scaled by
+    ``routed_scaling_factor``; per local expert: ``up_list[e]`` packed uint8 [I, H / 2], ``down_list[e]``
+    [H, I / 2] and their E8M0 scales [I, H / 32], [H, I / 32]; ``norm_scale`` [E_local, H]. ``experts_min`` /
+    ``experts_max`` are the global ids of the first / last local expert. ``mxfp8_input`` rounds ``x`` to MXFP8
+    (``kMxfp8Dynamic`` QAT); the relu^2 output inside the op is not rounded. ``op`` defaults to
+    ``torch.ops.hpu.mixture_of_experts.mxfp4``.
     """
+    assert experts_max - experts_min + 1 == len(up_list) == norm_scale.shape[0]
     tokens, hidden = x.shape
     k = topk_ids.shape[-1]
+    if mxfp8_input:
+        x = mxfp8_quant_dequant(x)
     rows = x.unsqueeze(1).expand(tokens, k, hidden).reshape(tokens * k, hidden)
     routing = topk_ids.reshape(tokens * k, 1).to(torch.int32)
     ones = torch.ones(tokens * k, 1, dtype=x.dtype, device=x.device)
@@ -118,22 +145,3 @@ def ergo_mxfp4_moe(x: torch.Tensor,
                  block_size, "relu", experts_min, experts_max, chunk_size, total_experts)
     return ergo_expert_rmsnorm_weighted_sum(routes.view(tokens, k, hidden), topk_ids, topk_weights, norm_scale,
                                             experts_min, eps, x.dtype)
-
-
-def ergo_moe_reference(x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor, up: torch.Tensor,
-                       down: torch.Tensor, norm_scale: torch.Tensor, experts_min: int, eps: float) -> torch.Tensor:
-    """Naive per-route reference on dequantized weights: up [E_local, I, H], down [E_local, H, I] in ``x.dtype``."""
-    tokens, k = topk_ids.shape
-    num_local = up.shape[0]
-    out = torch.zeros(tokens, x.shape[-1], dtype=torch.float32, device=x.device)
-    for t in range(tokens):
-        for slot in range(k):
-            e = int(topk_ids[t, slot]) - experts_min
-            if not 0 <= e < num_local:
-                continue
-            h = (x[t] @ up[e].t()).float()
-            h = torch.relu(h).square().to(x.dtype)
-            y = (h @ down[e].t()).float()
-            y = y * torch.rsqrt(y.square().mean() + eps) * norm_scale[e].float()
-            out[t] += y.to(x.dtype).float() * topk_weights[t, slot].float()
-    return out.to(x.dtype)
