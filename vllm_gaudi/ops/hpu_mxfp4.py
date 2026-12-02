@@ -254,6 +254,24 @@ class HPUKimiK3Mxfp4MoEMethod(Mxfp4MoEMethod):
         return _hpu_mxfp4_routed_apply(layer, x, topk_weights, topk_ids, self.group_size)
 
 
+class HPUErgoMxfp4MoEMethod(HPUKimiK3Mxfp4MoEMethod):
+    """HPU method for the routed experts of an Ergo checkpoint: keeps the packed MXFP4 tensors for
+    ``ergo_routed_experts`` (ops/hpu_ergo_moe.py), which HpuErgoMoE calls directly instead of through ``apply``."""
+
+    def process_weights_after_loading(self, layer) -> None:
+        return None
+
+    def apply(self, layer, x, topk_weights, topk_ids, shared_experts=None, shared_experts_input=None):
+        raise NotImplementedError("Ergo routed experts are run by HpuErgoMoE")
+
+
+def _current_config_is_ergo() -> bool:
+    from vllm.config import get_current_vllm_config_or_none
+    vllm_config = get_current_vllm_config_or_none()
+    model_config = getattr(vllm_config, "model_config", None)
+    return "ErgoForCausalLM" in (getattr(model_config, "architectures", None) or ())
+
+
 def _route_kimi_k3_moe_method() -> None:
     """Make ``Mxfp4Config`` build the HPU method for Kimi-K3 (and only Kimi-K3).
 
@@ -271,6 +289,8 @@ def _route_kimi_k3_moe_method() -> None:
     def _make_moe_method(self, moe):
         if _current_config_is_kimi_k3():
             return HPUKimiK3Mxfp4MoEMethod(moe)
+        if _current_config_is_ergo():
+            return HPUErgoMxfp4MoEMethod(moe)
         return orig(self, moe)
 
     config_cls._make_moe_method = _make_moe_method

@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Ergo on HPU: the upstream Ergo model with its Triton ops and routed experts replaced by PyTorch versions.
+
+Importing this module swaps three names in ``vllm.models.ergo.nvidia`` (``qk_norm_rope``, ``residual_norm`` and
+``ErgoMoE``); the architecture is registered by ``vllm_gaudi.models.register_model``.
+"""
+
+import torch
+from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.models.ergo.nvidia import attention as ergo_attention
+from vllm.models.ergo.nvidia import model as ergo_model
+from vllm.models.ergo.nvidia import moe as ergo_moe
+
+from vllm_gaudi.ops.hpu_ergo_moe import ergo_route, ergo_routed_experts
+
+
+def _rms_scale(x: torch.Tensor, eps: float) -> torch.Tensor:
+    return torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+
+
+def qk_norm_rope(qkv, positions, q_weight, k_weight, eps, cos_sin_cache, num_q_heads, num_kv_heads):
+    """Per-head q/k RMSNorm (rounded to the qkv dtype), then interleaved-pair RoPE in fp32."""
+    head_dim = q_weight.shape[0]
+    dtype = qkv.dtype
+    q_end = num_q_heads * head_dim
+    q = qkv[:, :q_end].reshape(-1, num_q_heads, head_dim)
+    k = qkv[:, q_end:q_end + num_kv_heads * head_dim].reshape(-1, num_kv_heads, head_dim)
+    cos_sin = cos_sin_cache[positions[:qkv.shape[0]]]
+    cos = cos_sin[:, :head_dim // 2].float().unsqueeze(1)
+    sin = cos_sin[:, head_dim // 2:].float().unsqueeze(1)
+
+    def norm_rope(x, weight):
+        a = x.float()
+        n = (a * _rms_scale(a, eps) * weight).to(dtype).float()
+        n0, n1 = n[..., 0::2], n[..., 1::2]
+        rotated = torch.stack((n0 * cos - n1 * sin, n1 * cos + n0 * sin), dim=-1)
+        return rotated.flatten(-2).to(dtype).reshape(qkv.shape[0], -1)
+
+    return norm_rope(q, q_weight), norm_rope(k, k_weight)
+
+
+def residual_norm(branch,
+                  residual,
+                  post_weight,
+                  branch_coef,
+                  residual_coef,
+                  next_weight,
+                  eps,
+                  shared=None,
+                  shared_scale=None):
+    """One Ergo sublayer boundary in fp32: optional shared-expert add, post-norm, gated residual mix and the next
+    projection's input norm. Returns the new fp32 residual and the next input in ``branch``'s dtype."""
+    dtype = branch.dtype
+    b = branch.float()
+    if shared is not None:
+        s = shared.float()
+        s = (s * _rms_scale(s, eps) * shared_scale).to(dtype).float()
+        b = (b + s).to(dtype).float()
+    b = b * _rms_scale(b, eps) * post_weight
+    new_residual = branch_coef * b + residual_coef * residual
+    next_input = (new_residual * _rms_scale(new_residual, eps) * next_weight).to(dtype)
+    return new_residual, next_input
+
+
+class HpuErgoMoE(ergo_moe.ErgoMoE):
+    """Routing and routed experts in PyTorch; the shared expert and the weight layout are the upstream ones."""
+
+    def process_weights_after_loading(self) -> None:
+        # the upstream check requires CUDA expert kernels; the HPU method keeps the packed MXFP4 weights
+        return None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        moe_parallel_config = self.experts.routed_experts.moe_config.moe_parallel_config
+        # the all-reduce below runs in the TP group, which spans the whole EP group only without data parallelism
+        assert moe_parallel_config.dp_size == 1, "Ergo on HPU does not support data parallelism"
+        assert not self.is_sequence_parallel, "Ergo on HPU does not support sequence-parallel MoE"
+        assert self.experts.routed_experts.expert_map is None or self._linear_expert_map(), \
+            "Ergo on HPU needs a linear expert placement"
+
+    def _linear_expert_map(self) -> bool:
+        local = self.experts.routed_experts.expert_map
+        owned = (local >= 0).nonzero().flatten()
+        return bool(torch.equal(owned, torch.arange(owned[0], owned[0] + owned.numel(), device=owned.device)))
+
+    def forward(self, x: torch.Tensor):
+        shared = self._shared_expert(x)
+        routed_experts = self.experts.routed_experts
+        logits = x.float() @ self.gate_kernel.float().t()
+        topk_weights, topk_ids = ergo_route(logits, self.router_bias, self.top_k, self.routed_scaling_factor)
+        experts_min = routed_experts.moe_config.ep_rank * routed_experts.local_num_experts
+        routed = ergo_routed_experts(x,
+                                     topk_ids,
+                                     topk_weights,
+                                     routed_experts.w13_weight,
+                                     routed_experts.w13_weight_scale,
+                                     routed_experts.w2_weight,
+                                     routed_experts.w2_weight_scale,
+                                     routed_experts.expert_output_norm_scale,
+                                     experts_min,
+                                     self.eps,
+                                     emulate_mxfp8=routed_experts.moe_config.qat_activation_key is not None)
+        if routed_experts.moe_config.moe_parallel_config.ep_size > 1:
+            routed = tensor_model_parallel_all_reduce(routed)
+        return routed, shared
+
+
+ergo_attention.qk_norm_rope = qk_norm_rope
+ergo_model.residual_norm = residual_norm
+ergo_model.ErgoMoE = HpuErgoMoE
+
+
+class HpuErgoForCausalLM(ergo_model.ErgoForCausalLM):
+    """The HPU runner passes [batch, seq] tokens; Ergo's layers work on flat token rows."""
+
+    def forward(self, input_ids=None, positions=None, intermediate_tensors=None, inputs_embeds=None):
+        if input_ids is not None and input_ids.dim() == 2:
+            input_ids = input_ids.reshape(-1)
+        if inputs_embeds is not None and inputs_embeds.dim() == 3:
+            inputs_embeds = inputs_embeds.reshape(-1, inputs_embeds.size(-1))
+        if positions is not None and positions.dim() == 2:
+            positions = positions.reshape(-1)
+        return super().forward(input_ids, positions, intermediate_tensors, inputs_embeds)

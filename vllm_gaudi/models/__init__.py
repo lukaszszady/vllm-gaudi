@@ -96,6 +96,12 @@ def register_model():
     # Same for EXAONE 3 (vllm-project/vllm#66416), through Llama with its weight and config names mapped.
     ModelRegistry.register_model("ExaoneForCausalLM", "vllm_gaudi.models.exaone:ExaoneForCausalLM")
 
+    # Registered lazily: the module imports the upstream Ergo model, which only exists in vLLM builds that ship it.
+    ModelRegistry.register_model("ErgoForCausalLM", "vllm_gaudi.models.ergo:HpuErgoForCausalLM")
+
+    from vllm_gaudi.models.ergo_config import patch_ergo_config
+    patch_ergo_config()
+
     import vllm_gaudi.models.gptoss_mxfp4  # noqa: F401
     import vllm_gaudi.models.qwen3_next  # noqa: F401
     import vllm_gaudi.models.qwen3_5  # noqa: F401
