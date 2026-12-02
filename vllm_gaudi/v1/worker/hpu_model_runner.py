@@ -3316,8 +3316,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         seek_buckets = bool(num_tokens > 1)
 
         # PAD FOR STATIC SHAPES.
+        total_blocks = sum(num_blocks)
         padded_batch_size: int
-        padded_batch_size = self.bucketing_manager.find_decode_bucket(num_decodes, sum(num_blocks), seek_buckets)[0]
+        padded_batch_size = self.bucketing_manager.find_decode_bucket(num_decodes, total_blocks, seek_buckets)[0]
 
         # dp aware padding
         padded_batch_size += self.get_dp_padding(padded_batch_size)
@@ -3326,20 +3327,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_tokens_per_req = num_tokens_per_req + [0] * (padded_batch_size - num_decodes)
 
         block_tables_list = []
-        max_blocks = max(num_blocks) if num_blocks else 0
-        # single conversion for the whole batch while the slice stays small
-        bulk = num_decodes >= 4 and num_decodes * max_blocks <= 65536
-        if bulk:
-            all_rows = block_table_cpu_tensor[:num_decodes, :max_blocks].tolist()
-            for i, n in enumerate(num_blocks):
-                seq_block_table = all_rows[i][:n]
-                assert len(seq_block_table) == n
-                block_tables_list.extend([seq_block_table] * num_tokens)
-        else:
-            for i, n in enumerate(num_blocks):
-                seq_block_table = block_table_cpu_tensor[i, :n].tolist()
-                assert len(seq_block_table) == n
-                block_tables_list.extend([seq_block_table] * num_tokens)
+        max_blocks = max(num_blocks)
+        # single conversion for the whole batch while the padded slice stays small
+        bulk = num_decodes >= 4 and num_decodes * max_blocks <= min(65536, total_blocks + 128 * num_decodes)
+        all_rows = block_table_cpu_tensor[:num_decodes, :max_blocks].tolist() if bulk else None
+        for i, n in enumerate(num_blocks):
+            seq_block_table = all_rows[i][:n] if bulk else block_table_cpu_tensor[i, :n].tolist()
+            assert len(seq_block_table) == n
+            block_tables_list.extend([seq_block_table] * num_tokens)
 
         ###################################
         # initialize positions with padding
