@@ -13,7 +13,7 @@ from vllm.models.ergo.nvidia import moe as ergo_moe
 
 import vllm_gaudi.envs as gaudi_envs
 from vllm_gaudi.extension.runtime import get_config
-from vllm_gaudi.ops.hpu_ergo_moe import ergo_moe_chunk_size, ergo_mxfp4_moe, ergo_route, ergo_routed_experts
+from vllm_gaudi.ops.hpu_ergo_moe import ergo_expert_views, ergo_moe_chunk_size, ergo_mxfp4_moe, ergo_route, ergo_routed_experts
 
 
 def _rms_scale(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -95,7 +95,7 @@ class HpuErgoMoE(ergo_moe.ErgoMoE):
         experts_min = routed_experts.moe_config.ep_rank * routed_experts.local_num_experts
         emulate_mxfp8 = routed_experts.moe_config.qat_activation_key is not None
         if self.moe_impl == "fused":
-            up, down, up_scale, down_scale, norm_scale = routed_experts.ergo_expert_views
+            up, down, up_scale, down_scale, norm_scale = ergo_expert_views(routed_experts)
             config = get_config()
             routed = ergo_mxfp4_moe(x,
                                     topk_ids,

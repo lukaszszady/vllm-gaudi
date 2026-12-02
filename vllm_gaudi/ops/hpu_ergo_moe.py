@@ -87,12 +87,29 @@ def _default_op() -> Callable:
     return _COMPILED["mxfp4"]
 
 
+def ergo_expert_views(layer) -> tuple:
+    """Per-expert views of the routed-expert weights, rebuilt when ``model.to(device)`` moved them after loading."""
+    device = layer.w13_weight.device
+    cached = layer.__dict__.get("_ergo_views")
+    if cached is None or cached[0] != device:
+        views = (
+            tuple(layer.w13_weight.data.unbind(0)),
+            tuple(layer.w2_weight.data.unbind(0)),
+            tuple(layer.w13_weight_scale.data.unbind(0)),
+            tuple(layer.w2_weight_scale.data.unbind(0)),
+            layer.expert_output_norm_scale.data,
+        )
+        cached = layer.__dict__["_ergo_views"] = (device, views)
+    return cached[1]
+
+
 def mxfp8_quant_dequant(x: torch.Tensor) -> torch.Tensor:
     """Round ``x`` to MXFP8 values (E4M3 elements, one E8M0 scale per 32 along the last dim), in ``x.dtype``.
 
     Same rounding as vLLM's ``kMxfp8Dynamic`` quantization: biased exponent ``ceil(log2(amax / 448)) + 127``
     clamped to [0, 254], elements scaled by the reciprocal power of two.
     """
+    assert x.shape[-1] % MXFP8_BLOCK == 0
     shape = x.shape
     blocks = x.float().reshape(*shape[:-1], shape[-1] // MXFP8_BLOCK, MXFP8_BLOCK)
     amax = blocks.abs().amax(dim=-1, keepdim=True).clamp(min=torch.finfo(torch.float32).tiny)
@@ -155,7 +172,9 @@ def ergo_mxfp4_moe(x: torch.Tensor,
     (``kMxfp8Dynamic`` QAT); the relu^2 output inside the op is not rounded. ``op`` defaults to
     ``torch.ops.hpu.mixture_of_experts.mxfp4``.
     """
-    assert experts_max - experts_min + 1 == len(up_list) == norm_scale.shape[0]
+    local_experts = experts_max - experts_min + 1
+    assert local_experts == len(up_list) == len(down_list) == len(up_scale_list) == len(down_scale_list) \
+        == norm_scale.shape[0]
     tokens, hidden = x.shape
     k = topk_ids.shape[-1]
     if mxfp8_input:

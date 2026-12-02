@@ -260,14 +260,8 @@ class HPUErgoMxfp4MoEMethod(HPUKimiK3Mxfp4MoEMethod):
     through ``apply``."""
 
     def process_weights_after_loading(self, layer) -> None:
-        # zero-copy per-expert views for the fused op
-        layer.ergo_expert_views = (
-            tuple(layer.w13_weight.data.unbind(0)),
-            tuple(layer.w2_weight.data.unbind(0)),
-            tuple(layer.w13_weight_scale.data.unbind(0)),
-            tuple(layer.w2_weight_scale.data.unbind(0)),
-            layer.expert_output_norm_scale.data,
-        )
+        # the packed weights are used as loaded; HpuErgoMoE builds the per-expert views on first use
+        return None
 
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts=None, shared_experts_input=None):
         raise NotImplementedError("Ergo routed experts are run by HpuErgoMoE")

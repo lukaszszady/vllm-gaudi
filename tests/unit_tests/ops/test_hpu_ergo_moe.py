@@ -387,3 +387,44 @@ def test_chunk_size_follows_the_token_boundaries():
     chunks, bounds = [32, 512], [64, 1000000]
     assert [ergo.ergo_moe_chunk_size(r, chunks, bounds) for r in (1, 64, 65, 5000)] == [32, 32, 512, 512]
     assert ergo.ergo_moe_chunk_size(10**7, chunks, bounds) == 512
+
+
+@pytest.mark.parametrize("short", ["down", "up_scale", "down_scale"])
+def test_every_per_expert_list_must_match_the_expert_range(short):
+    x, ids, weights, up, up_s, down, down_s, norm_scale = _problem(4, seed=7)
+    lists = dict(up=list(up), down=list(down), up_scale=list(up_s), down_scale=list(down_s))
+    lists[short] = lists[short][:-1]
+    with pytest.raises(AssertionError):
+        ergo.ergo_mxfp4_moe(x,
+                            ids,
+                            weights,
+                            lists["up"],
+                            lists["down"],
+                            lists["up_scale"],
+                            lists["down_scale"],
+                            norm_scale,
+                            0,
+                            EXPERTS - 1,
+                            EPS,
+                            op=_OpEmulator())
+
+
+def test_mxfp8_quant_dequant_needs_whole_blocks():
+    with pytest.raises(AssertionError):
+        ergo.mxfp8_quant_dequant(torch.zeros(2, ergo.MXFP8_BLOCK + 1))
+
+
+def test_expert_views_follow_a_device_move_after_loading():
+    _, _, _, up, up_s, down, down_s, norm_scale = _problem(1)
+    layer = torch.nn.Module()
+    for name, t in (("w13_weight", up), ("w13_weight_scale", up_s), ("w2_weight", down), ("w2_weight_scale", down_s)):
+        layer.register_parameter(name, torch.nn.Parameter(t, requires_grad=False))
+    layer.register_parameter("expert_output_norm_scale", torch.nn.Parameter(norm_scale, requires_grad=False))
+    views = ergo.ergo_expert_views(layer)
+    assert ergo.ergo_expert_views(layer) is views
+    assert views[0][3].data_ptr() == layer.w13_weight.data[3].data_ptr()
+    layer.to("meta")
+    moved = ergo.ergo_expert_views(layer)
+    assert moved is not views
+    assert all(v.device.type == "meta" for v in moved[0] + moved[1] + moved[2] + moved[3])
+    assert moved[4].device.type == "meta"

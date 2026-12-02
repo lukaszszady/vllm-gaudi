@@ -161,6 +161,7 @@ def test_moe_forward_selects_the_implementation(monkeypatch, impl):
         calls["dense"] = True
         return torch.zeros_like(x)
 
+    monkeypatch.setattr(ergo, "ergo_expert_views", lambda layer: views)
     monkeypatch.setattr(ergo, "ergo_mxfp4_moe", fused)
     monkeypatch.setattr(ergo, "ergo_routed_experts", dense)
     monkeypatch.setattr(ergo, "get_config",
@@ -170,7 +171,6 @@ def test_moe_forward_selects_the_implementation(monkeypatch, impl):
         ep_rank=1, qat_activation_key=None, moe_parallel_config=types.SimpleNamespace(ep_size=1)),
                                    local_num_experts=2,
                                    global_num_experts=8,
-                                   ergo_expert_views=views,
                                    w13_weight=None,
                                    w13_weight_scale=None,
                                    w2_weight=None,
