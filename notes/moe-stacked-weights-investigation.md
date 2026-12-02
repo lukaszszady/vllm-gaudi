@@ -153,21 +153,23 @@ Graph input breakdown per MoE layer (E=16 local experts), derived from the
     `model.named_modules()`, swaps `p.moe_op = StackedFp8Moe(p.moe_op,
     ...)`. **Wired in the runner at the INC block, right after
     `hpu_initialize(mark_only_scales_as_const=True)`** — at `hpu_model_
-    runner.py:5295-5298` in the POC's vLLM-0.33-era tree, at `:6275-:6286`
-    in the 1.24.4_57 image base `f27d25a3`.
+    runner.py:5295-5299` in the POC's vLLM-0.33-era tree; the exact
+    insertion point at image base `f27d25a3` (1.24.4_57) is after
+    `_dedup_moe_op_weights(self.model)` (`:6283`) + `htcore.hpu_initialize(
+    model, mark_only_scales_as_const=True)` (`:6286`), i.e. before
+    `self.inc_initialized_successfully = True` (`:6287`).
   HPU-validated end-to-end in gdn-qa-tools `repro/granite4-1480-s5`
   (verdict 2026-11-30): image 1.24.4-38 + 3 custom libs (`libtpc_kernels.so`
   build s5k7, `libComplexGuid.so` s5k5, `libSynapse.so` syn5_x5), vllm-gaudi
-  `g4-fp8-candidate` (`a71c88ee` + `f8a` patch), Granite 4.0-H-Small, E=72,
-  40 MoE layers, mode "shared": `PASS  FP8 MoE in the server log: 40 ops
-  with stacked weights (mode shared), graph inputs per op [6] instead of
-  5 * E + 1`, gsm8k 0.8529, 1467 tok/s. **Caveat: this validation ran on
-  1.24.4-38, not _57, with custom stack libs, for a *BF16+BN* Granite
-  checkpoint (granite_fp8_moe.py's docstring "NeMo FP8-MoE POC, Granite
-  4.0-H" — the model is converted via INC at load too, but Granite's
-  checkpoint is 2-step BFGS/10-layer with a different INC mode). The
-  bit-identity claim is stack-independent, but the per-op "6" input count
-  and ITL/TPOT effect are not known for image 1.24.4_57 until re-ran.**
+  `a71c88ee` + patch, Granite 4.0-H, E=72, 40 MoE layers, mode "shared":
+  `PASS  FP8 MoE in the server log: 40 ops with stacked weights (mode
+  shared), graph inputs per op [6] instead of 5 * E + 1`, gsm8k 0.8529,
+  1467 tok/s. **Caveats: (a) both models (Granite and Maverick) are BF16
+  checkpoints FINISHED via INC at load — same mechanism, so the wrapper
+  design transfers; (b) the [6] measurement is on 1.24.4-38 with custom
+  tpc_kernels/ComplexGuid/Synapse libs, not the _57 stock stack — the
+  per-slot behaviour (stacked parents as graph inputs) must be re-verified
+  on _57 before claiming the effect for Maverick.**
 
 ## Step 2 verdict (per the task's branch)
 
