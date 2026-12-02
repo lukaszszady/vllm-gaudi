@@ -86,19 +86,22 @@ class HpuErgoStrictThinkingLogitsProcessor(LogitsProcessor):
             self.token_masks = masks.to(self.device)
         rows = async_h2d_copy([thinking, empty], dtype=torch.bool, device=self.device)
         mask = (rows[0][:, None] & self.token_masks[0]) | (rows[1][:, None] & self.token_masks[1])
-        return logits.masked_fill(mask, float("-inf"))
+        return logits.masked_fill_(mask, float("-inf"))
 
 
 def add_ergo_strict_thinking(logitsprocs: LogitsProcessors, vllm_config, device: torch.device, is_pin_memory: bool,
                              is_pooling_model: bool) -> LogitsProcessors:
     """Add the strict-thinking processor for Ergo models served with the Ergo tokenizer."""
     model_config = vllm_config.model_config
-    if (is_pooling_model or not gaudi_envs.VLLM_ERGO_STRICT_THINKING
-            or "ErgoForCausalLM" not in model_config.architectures or model_config.skip_tokenizer_init
+    if (is_pooling_model or "ErgoForCausalLM" not in model_config.architectures or model_config.skip_tokenizer_init
             or model_config.tokenizer_mode != "ergo"):
+        return logitsprocs
+    if not gaudi_envs.VLLM_ERGO_STRICT_THINKING:
+        logger().info_once("Ergo strict thinking is disabled by VLLM_ERGO_STRICT_THINKING=0.")
         return logitsprocs
     if vllm_config.speculative_config:
         logger().warning_once("Ergo strict thinking is skipped with speculative decoding.")
         return logitsprocs
     processor = HpuErgoStrictThinkingLogitsProcessor(vllm_config, device, is_pin_memory)
+    logger().info_once("Ergo strict thinking logits processor is enabled.")
     return LogitsProcessors([*logitsprocs.all, processor])

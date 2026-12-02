@@ -2,6 +2,7 @@
 """CPU unit tests for the HPU Ergo strict-thinking logits processor (vllm_gaudi/v1/sample/ergo_strict_thinking.py):
 row masks, batch bookkeeping and parity with the upstream mask. Needs a vLLM that ships Ergo."""
 
+import importlib
 import random
 import sys
 import types
@@ -11,14 +12,10 @@ import pytest
 import torch
 
 pytest.importorskip("vllm.tokenizers.ergo")
-for _name in ("habana_frameworks", "habana_frameworks.torch"):
-    sys.modules.setdefault(_name, mock.MagicMock())
 
 from vllm.tokenizers.ergo import REASONING_END, REASONING_START, ErgoTokenizer  # noqa: E402
 from vllm_gaudi.v1._vendored.sample.logits_processor import (  # noqa: E402
     BatchUpdate, LogitsProcessors, MoveDirectionality)
-from vllm_gaudi.v1.sample.ergo_strict_thinking import (  # noqa: E402
-    HpuErgoStrictThinkingLogitsProcessor, add_ergo_strict_thinking)
 
 VOCAB = 12
 START, END = 2, 3
@@ -27,12 +24,29 @@ TEXT = [6, 7, 8]
 
 
 @pytest.fixture
-def processor(monkeypatch):
+def ergo(monkeypatch):
+    """The module under test, imported with stubbed habana_frameworks that is dropped again afterwards."""
+    names = ("habana_frameworks", "habana_frameworks.torch")
+    for name in names:
+        if name not in sys.modules:
+            monkeypatch.setitem(sys.modules, name, mock.MagicMock())
+    imported = ("vllm_gaudi.utils", "vllm_gaudi.v1.sample.ergo_strict_thinking")
+    before = {name for name in imported if name in sys.modules}
+    module = importlib.import_module(imported[1])
+    yield module
+    for name in imported:
+        if name not in before:
+            sys.modules.pop(name, None)
+
+
+@pytest.fixture
+def processor(ergo, monkeypatch):
     tokenizer = object.__new__(ErgoTokenizer)
     tokenizer._special_ids = SPECIAL
     tokenizer.control_ids = {REASONING_START: START, REASONING_END: END}
     monkeypatch.setattr("vllm.tokenizers.cached_tokenizer_from_config", lambda model_config: tokenizer)
-    return HpuErgoStrictThinkingLogitsProcessor(types.SimpleNamespace(model_config=None), torch.device("cpu"), False)
+    return ergo.HpuErgoStrictThinkingLogitsProcessor(types.SimpleNamespace(model_config=None), torch.device("cpu"),
+                                                     False)
 
 
 def _add(proc, rows):
@@ -128,13 +142,13 @@ def _vllm_config(monkeypatch, *, arch="ErgoForCausalLM", tokenizer_mode="ergo", 
     return types.SimpleNamespace(model_config=model_config, speculative_config=spec)
 
 
-def _with_runner(config, pooling=False):
-    return add_ergo_strict_thinking(LogitsProcessors(), config, torch.device("cpu"), False, pooling)
+def _with_runner(ergo, config, pooling=False):
+    return ergo.add_ergo_strict_thinking(LogitsProcessors(), config, torch.device("cpu"), False, pooling)
 
 
-def test_runner_adds_the_processor_for_ergo(processor, monkeypatch):
-    added = list(_with_runner(_vllm_config(monkeypatch)).all)
-    assert [type(p) for p in added] == [HpuErgoStrictThinkingLogitsProcessor]
+def test_runner_adds_the_processor_for_ergo(processor, ergo, monkeypatch):
+    added = list(_with_runner(ergo, _vllm_config(monkeypatch)).all)
+    assert [type(p) for p in added] == [ergo.HpuErgoStrictThinkingLogitsProcessor]
 
 
 @pytest.mark.parametrize("kwargs", [{
@@ -146,16 +160,16 @@ def test_runner_adds_the_processor_for_ergo(processor, monkeypatch):
 }, {
     "spec": object()
 }])
-def test_runner_skips_the_processor(processor, monkeypatch, kwargs):
-    assert not list(_with_runner(_vllm_config(monkeypatch, **kwargs)).all)
+def test_runner_skips_the_processor(processor, ergo, monkeypatch, kwargs):
+    assert not list(_with_runner(ergo, _vllm_config(monkeypatch, **kwargs)).all)
 
 
-def test_runner_skips_the_processor_for_pooling_and_env_off(processor, monkeypatch):
+def test_runner_skips_the_processor_for_pooling_and_env_off(processor, ergo, monkeypatch):
     config = _vllm_config(monkeypatch)
-    assert not list(_with_runner(config, pooling=True).all)
+    assert not list(_with_runner(ergo, config, pooling=True).all)
     from vllm_gaudi import envs as gaudi_envs
     monkeypatch.setattr(gaudi_envs, "VLLM_ERGO_STRICT_THINKING", False)
-    assert not list(_with_runner(config).all)
+    assert not list(_with_runner(ergo, config).all)
 
 
 def test_frontend_validator_accepts_the_patched_model_config():
