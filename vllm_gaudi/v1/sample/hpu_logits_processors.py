@@ -11,6 +11,7 @@ from collections.abc import Sequence
 import torch
 
 from vllm_gaudi.utils import async_h2d_copy
+from vllm_gaudi.v1.sample.ergo_strict_thinking import HpuErgoStrictThinkingLogitsProcessor
 from vllm_gaudi.v1._vendored.sample.logits_processor import (BatchUpdate, LogitBiasLogitsProcessor, LogitsProcessor,
                                                              LogitsProcessors, MinPLogitsProcessor,
                                                              MinTokensLogitsProcessor)
@@ -26,6 +27,8 @@ def is_active(processor: LogitsProcessor) -> bool:
         return bool(processor.biases)
     if isinstance(processor, MinPLogitsProcessor):
         return processor.min_p_count > 0
+    if isinstance(processor, HpuErgoStrictThinkingLogitsProcessor):
+        return processor.has_thinking()
     return True
 
 

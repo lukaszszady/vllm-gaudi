@@ -21,6 +21,7 @@ from vllm_gaudi.v1._vendored.sample.metadata import SamplingMetadata
 from vllm_gaudi.v1._vendored.worker.block_table import MultiGroupBlockTable
 from vllm_gaudi.v1._vendored.sample.logits_processor import (BatchUpdateBuilder, LogitsProcessors, MoveDirectionality)
 from vllm_gaudi.v1._vendored.sample.thinking_budget_state import maybe_create_thinking_budget_state_holder
+from vllm_gaudi.v1.sample.ergo_strict_thinking import HpuErgoStrictThinkingLogitsProcessor
 from vllm_gaudi.v1.sample.hpu_logits_processors import logitsprocs_for_call
 from vllm_gaudi.v1.sample.hpu_thinking_budget import budgeted_rows, sync_thinking_budget, thinking_budget_for_call
 
@@ -1078,17 +1079,20 @@ class InputBatch:
     def needs_output_token_ids(self) -> bool:
         """Whether any sampler consumer reads output_token_ids this batch.
 
-        Penalties, bad_words and the thinking-token budget read it, so the -1
-        placeholders must be repaired before sampling if any is active for any
-        request.
+        Penalties, bad_words, the thinking-token budget and Ergo strict thinking
+        read it, so the -1 placeholders must be repaired before sampling if any
+        is active for any request.
 
         Upstream also ORs in a custom-logitsprocs flag. HPU refuses custom
-        logits processors, and of the builtin ones only min_tokens reads the
-        outputs, for their count, which the placeholders keep right.
+        logits processors except Ergo strict thinking, and of the builtin ones
+        only min_tokens reads the outputs, for their count, which the
+        placeholders keep right.
         """
         holder = self.thinking_budget_state_holder
         return (not self.no_penalties or bool(self.bad_words_token_ids)
-                or (holder is not None and holder.has_tracked_requests()))
+                or (holder is not None and holder.has_tracked_requests()) or any(
+                    isinstance(p, HpuErgoStrictThinkingLogitsProcessor) and p.has_thinking()
+                    for p in self.logitsprocs.all))
 
     @property
     def max_num_logprobs(self) -> Optional[int]:
