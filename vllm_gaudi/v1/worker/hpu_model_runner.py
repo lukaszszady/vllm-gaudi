@@ -2628,12 +2628,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 slice-based fetch.
         """
         block_size = self.attn_block_size if block_size is None else block_size
-        last_block_usage = [slot[0] % block_size + 1 for slot in slot_mapping]
-        block_groups = [[i] * len(bt) for i, bt in enumerate(block_tables)]
-        block_usage = [[block_size] * (len(bt) - 1) + [lbu] for bt, lbu in zip(block_tables, last_block_usage) if bt]
-        block_list = flatten(block_tables)
-        block_groups = flatten(block_groups)
-        block_usage = flatten(block_usage)
+        n = len(block_tables)
+        block_lengths = np.fromiter(map(len, block_tables), dtype=np.int64, count=n)
+        # one KV token per row, held by the row's last block
+        counts = (np.fromiter((slot[0] for slot in slot_mapping[:n]), dtype=np.int64, count=n) % block_size + 1)
+        nonempty = block_lengths > 0
+        block_starts = np.concatenate(([0], np.cumsum(block_lengths)[:-1]))
+        block_usage = np.full(int(block_lengths.sum()), block_size, dtype=np.int64)
+        if nonempty.any():
+            block_usage[(block_starts + block_lengths - 1)[nonempty]] = counts[nonempty]
+        block_list = list(itertools.chain.from_iterable(block_tables))
+        block_groups = np.repeat(np.arange(n, dtype=np.int64), block_lengths).tolist()
+        block_usage = block_usage.tolist()
         assert len(block_list) == len(block_groups)
         assert len(block_list) == len(block_usage)
 
