@@ -1,19 +1,18 @@
 diff --git a/sample/logits_processor/__init__.py b/sample/logits_processor/__init__.py
-index 21aec3c..3db5e9b 100644
+index e56ba331..9013bfba 100644
 --- a/sample/logits_processor/__init__.py
 +++ b/sample/logits_processor/__init__.py
-@@ -38,6 +38,10 @@ STR_SPEC_DEC_REJECTS_LOGITSPROCS = (
+@@ -38,6 +38,9 @@ STR_SPEC_DEC_REJECTS_LOGITSPROCS = (
      "Custom logits processors are not supported when speculative decoding is enabled."
  )
  
 +# vllm-gaudi local change [P7]
 +STR_HPU_REJECTS_LOGITSPROCS = "Custom logits processors are not supported on HPU"
-+HPU_ERGO_STRICT_THINKING = "vllm_gaudi.v1.sample.ergo_strict_thinking:HpuErgoStrictThinkingLogitsProcessor"
 +
  LOGITSPROCS_GROUP = "vllm.logits_processors"
  
  BUILTIN_LOGITS_PROCESSORS: list[type[LogitsProcessor]] = [
-@@ -49,31 +53,10 @@ BUILTIN_LOGITS_PROCESSORS: list[type[LogitsProcessor]] = [
+@@ -49,31 +52,10 @@ BUILTIN_LOGITS_PROCESSORS: list[type[LogitsProcessor]] = [
  
  def _load_logitsprocs_plugins() -> list[type[LogitsProcessor]]:
      """Load all installed logit processor plugins."""
@@ -49,12 +48,12 @@ index 21aec3c..3db5e9b 100644
  
  
  def _load_logitsprocs_by_fqcns(
-@@ -188,6 +171,9 @@ def build_logitsprocs(
+@@ -188,6 +170,9 @@ def build_logitsprocs(
      is_pooling_model: bool,
      custom_logitsprocs: Sequence[str | type[LogitsProcessor]] = (),
  ) -> LogitsProcessors:
 +    # vllm-gaudi local change [P7]
-+    if any(logitproc != HPU_ERGO_STRICT_THINKING for logitproc in custom_logitsprocs):
++    if custom_logitsprocs:
 +        raise ValueError(STR_HPU_REJECTS_LOGITSPROCS)
      if is_pooling_model:
          if custom_logitsprocs:

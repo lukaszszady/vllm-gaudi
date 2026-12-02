@@ -3,20 +3,22 @@
 row masks, batch bookkeeping and parity with the upstream mask. Needs a vLLM that ships Ergo."""
 
 import random
+import sys
 import types
+from unittest import mock
 
 import pytest
 import torch
 
 pytest.importorskip("vllm.tokenizers.ergo")
+for _name in ("habana_frameworks", "habana_frameworks.torch"):
+    sys.modules.setdefault(_name, mock.MagicMock())
 
 from vllm.tokenizers.ergo import REASONING_END, REASONING_START, ErgoTokenizer  # noqa: E402
-from vllm_gaudi.v1._vendored.sample.logits_processor import (
-    HPU_ERGO_STRICT_THINKING,
-    BatchUpdate,  # noqa: E402
-    MoveDirectionality,
-    build_logitsprocs)
-from vllm_gaudi.v1.sample.ergo_strict_thinking import HpuErgoStrictThinkingLogitsProcessor  # noqa: E402
+from vllm_gaudi.v1._vendored.sample.logits_processor import (  # noqa: E402
+    BatchUpdate, LogitsProcessors, MoveDirectionality)
+from vllm_gaudi.v1.sample.ergo_strict_thinking import (  # noqa: E402
+    HpuErgoStrictThinkingLogitsProcessor, add_ergo_strict_thinking)
 
 VOCAB = 12
 START, END = 2, 3
@@ -119,9 +121,50 @@ def test_parity_with_upstream_mask(processor):
         assert torch.equal(processor.apply(torch.zeros(num, VOCAB)), expected)
 
 
-def test_only_the_hpu_port_is_accepted_as_a_custom_processor():
-    config = types.SimpleNamespace(speculative_config=None)
-    with pytest.raises(ValueError, match="not supported on HPU"):
-        build_logitsprocs(config, torch.device("cpu"), False, False, ["user.mod:Proc"])
-    with pytest.raises(ValueError, match="not supported on HPU"):
-        build_logitsprocs(config, torch.device("cpu"), False, False, [HPU_ERGO_STRICT_THINKING, "user.mod:Proc"])
+def _vllm_config(monkeypatch, *, arch="ErgoForCausalLM", tokenizer_mode="ergo", skip=False, spec=None):
+    from vllm_gaudi import envs as gaudi_envs
+    monkeypatch.setattr(gaudi_envs, "VLLM_ERGO_STRICT_THINKING", True)
+    model_config = types.SimpleNamespace(architectures=[arch], tokenizer_mode=tokenizer_mode, skip_tokenizer_init=skip)
+    return types.SimpleNamespace(model_config=model_config, speculative_config=spec)
+
+
+def _with_runner(config, pooling=False):
+    return add_ergo_strict_thinking(LogitsProcessors(), config, torch.device("cpu"), False, pooling)
+
+
+def test_runner_adds_the_processor_for_ergo(processor, monkeypatch):
+    added = list(_with_runner(_vllm_config(monkeypatch)).all)
+    assert [type(p) for p in added] == [HpuErgoStrictThinkingLogitsProcessor]
+
+
+@pytest.mark.parametrize("kwargs", [{
+    "arch": "LlamaForCausalLM"
+}, {
+    "tokenizer_mode": "auto"
+}, {
+    "skip": True
+}, {
+    "spec": object()
+}])
+def test_runner_skips_the_processor(processor, monkeypatch, kwargs):
+    assert not list(_with_runner(_vllm_config(monkeypatch, **kwargs)).all)
+
+
+def test_runner_skips_the_processor_for_pooling_and_env_off(processor, monkeypatch):
+    config = _vllm_config(monkeypatch)
+    assert not list(_with_runner(config, pooling=True).all)
+    from vllm_gaudi import envs as gaudi_envs
+    monkeypatch.setattr(gaudi_envs, "VLLM_ERGO_STRICT_THINKING", False)
+    assert not list(_with_runner(config).all)
+
+
+def test_frontend_validator_accepts_the_patched_model_config():
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+    from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_processors_params_validator
+
+    from vllm_gaudi.models.ergo_config import patch_ergo_model_config
+
+    patch_ergo_model_config()
+    model_config = types.SimpleNamespace(skip_tokenizer_init=False, tokenizer_mode="ergo", logits_processors=None)
+    MODELS_CONFIG_MAP["ErgoForCausalLM"].verify_and_update_model_config(model_config)
+    build_custom_logits_processors_params_validator(model_config.logits_processors)

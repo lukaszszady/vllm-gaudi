@@ -9,7 +9,10 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm_gaudi.v1._vendored.sample.logits_processor import BatchUpdate, LogitsProcessor
+from vllm_gaudi import envs as gaudi_envs
+from vllm_gaudi.extension.logger import logger
+from vllm_gaudi.utils import async_h2d_copy
+from vllm_gaudi.v1._vendored.sample.logits_processor import BatchUpdate, LogitsProcessor, LogitsProcessors
 from vllm_gaudi.v1._vendored.sample.logits_processor.builtin import process_dict_updates
 
 
@@ -31,9 +34,8 @@ class HpuErgoStrictThinkingLogitsProcessor(LogitsProcessor):
         self.start_id = tokenizer.control_ids[REASONING_START]
         self.end_id = tokenizer.control_ids[REASONING_END]
         self.device = device
-        self.excluded_ids = torch.tensor([i for i in tokenizer.all_special_ids if i != self.end_id],
-                                         dtype=torch.long,
-                                         device=device)
+        self.excluded_ids = [i for i in tokenizer.all_special_ids if i != self.end_id]
+        self.token_masks: torch.Tensor | None = None
         self.thinking: dict[int, _Thinking] = {}
 
     def is_argmax_invariant(self) -> bool:
@@ -77,7 +79,26 @@ class HpuErgoStrictThinkingLogitsProcessor(LogitsProcessor):
                 empty[row] = not state.output_ids
         if not any(thinking):
             return logits
-        rows = torch.tensor([thinking, empty], dtype=torch.bool).to(self.device, non_blocking=True)
-        logits[:, self.excluded_ids] = logits[:, self.excluded_ids].masked_fill(rows[0][:, None], float("-inf"))
-        logits[:, self.end_id] = logits[:, self.end_id].masked_fill(rows[1], float("-inf"))
-        return logits
+        if self.token_masks is None or self.token_masks.shape[1] != logits.shape[1]:
+            masks = torch.zeros(2, logits.shape[1], dtype=torch.bool)
+            masks[0, self.excluded_ids] = True
+            masks[1, self.end_id] = True
+            self.token_masks = masks.to(self.device)
+        rows = async_h2d_copy([thinking, empty], dtype=torch.bool, device=self.device)
+        mask = (rows[0][:, None] & self.token_masks[0]) | (rows[1][:, None] & self.token_masks[1])
+        return logits.masked_fill(mask, float("-inf"))
+
+
+def add_ergo_strict_thinking(logitsprocs: LogitsProcessors, vllm_config, device: torch.device, is_pin_memory: bool,
+                             is_pooling_model: bool) -> LogitsProcessors:
+    """Add the strict-thinking processor for Ergo models served with the Ergo tokenizer."""
+    model_config = vllm_config.model_config
+    if (is_pooling_model or not gaudi_envs.VLLM_ERGO_STRICT_THINKING
+            or "ErgoForCausalLM" not in model_config.architectures or model_config.skip_tokenizer_init
+            or model_config.tokenizer_mode != "ergo"):
+        return logitsprocs
+    if vllm_config.speculative_config:
+        logger().warning_once("Ergo strict thinking is skipped with speculative decoding.")
+        return logitsprocs
+    processor = HpuErgoStrictThinkingLogitsProcessor(vllm_config, device, is_pin_memory)
+    return LogitsProcessors([*logitsprocs.all, processor])

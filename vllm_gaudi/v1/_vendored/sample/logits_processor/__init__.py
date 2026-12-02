@@ -40,7 +40,6 @@ STR_SPEC_DEC_REJECTS_LOGITSPROCS = (
 
 # vllm-gaudi local change [P7]
 STR_HPU_REJECTS_LOGITSPROCS = "Custom logits processors are not supported on HPU"
-HPU_ERGO_STRICT_THINKING = "vllm_gaudi.v1.sample.ergo_strict_thinking:HpuErgoStrictThinkingLogitsProcessor"
 
 LOGITSPROCS_GROUP = "vllm.logits_processors"
 
@@ -172,7 +171,7 @@ def build_logitsprocs(
     custom_logitsprocs: Sequence[str | type[LogitsProcessor]] = (),
 ) -> LogitsProcessors:
     # vllm-gaudi local change [P7]
-    if any(logitproc != HPU_ERGO_STRICT_THINKING for logitproc in custom_logitsprocs):
+    if custom_logitsprocs:
         raise ValueError(STR_HPU_REJECTS_LOGITSPROCS)
     if is_pooling_model:
         if custom_logitsprocs:

@@ -138,11 +138,10 @@ def test_config_gets_the_sliding_window_fields():
     assert len(set(config.layer_types)) > 1
 
 
-def test_model_config_maps_only_strict_thinking(monkeypatch):
+def test_model_config_drops_only_strict_thinking():
     from vllm.model_executor.models.config import ERGO_STRICT_THINKING, MODELS_CONFIG_MAP
 
     from vllm_gaudi.models.ergo_config import patch_ergo_model_config
-    from vllm_gaudi.v1._vendored.sample.logits_processor import HPU_ERGO_STRICT_THINKING
 
     patch_ergo_model_config()
     patch_ergo_model_config()
@@ -155,12 +154,9 @@ def test_model_config_maps_only_strict_thinking(monkeypatch):
         hook(model_config)
         return model_config.logits_processors
 
-    assert run(None) == [HPU_ERGO_STRICT_THINKING]
-    assert run(["user.Proc"]) == ["user.Proc", HPU_ERGO_STRICT_THINKING]
-    monkeypatch.setenv("VLLM_ERGO_STRICT_THINKING", "0")
     assert not run(None)
     assert run(["user.Proc"]) == ["user.Proc"]
-    assert ERGO_STRICT_THINKING not in (run(None) or [])
+    assert ERGO_STRICT_THINKING not in (run([ERGO_STRICT_THINKING, "user.Proc"]) or [])
 
 
 def test_moe_local_expert_range_comes_from_the_map():

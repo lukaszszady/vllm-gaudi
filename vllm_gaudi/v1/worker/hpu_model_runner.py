@@ -106,6 +106,7 @@ from vllm_gaudi.v1._vendored.spec_decode.ngram_proposer import NgramProposer
 from vllm_gaudi.v1.spec_decode.methods import uses_eagle_proposer
 from vllm_gaudi.v1._vendored.sample.sampler import Sampler
 from vllm_gaudi.v1._vendored.sample.logits_processor import LogitsProcessors, build_logitsprocs
+from vllm_gaudi.v1.sample.ergo_strict_thinking import add_ergo_strict_thinking
 from torch.nn.utils.rnn import pad_sequence
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.sampling_params import SamplingParams
@@ -1818,8 +1819,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             block_sizes=[self.block_size],
             kernel_block_sizes=[self.block_size],
             is_spec_decode=bool(self.vllm_config.speculative_config),
-            logitsprocs=build_logitsprocs(self.vllm_config, self.device, self.pin_memory, self.is_pooling_model,
-                                          self.vllm_config.model_config.logits_processors),
+            logitsprocs=self._build_logitsprocs(self.scheduler_config.max_num_seqs),
             **self._thinking_budget_args(),
         )
 
@@ -5580,8 +5580,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             vllm_config = copy.copy(vllm_config)
             vllm_config.scheduler_config = copy.copy(vllm_config.scheduler_config)
             vllm_config.scheduler_config.max_num_seqs = max_num_reqs
-        return build_logitsprocs(vllm_config, self.device, self.pin_memory, self.is_pooling_model,
-                                 self.vllm_config.model_config.logits_processors)
+        logitsprocs = build_logitsprocs(vllm_config, self.device, self.pin_memory, self.is_pooling_model,
+                                        self.vllm_config.model_config.logits_processors)
+        return add_ergo_strict_thinking(logitsprocs, vllm_config, self.device, self.pin_memory, self.is_pooling_model)
 
     def _ensure_decodes_first(self, scheduler_output: "SchedulerOutput"):
         num_reqs = self.input_batch.num_reqs
