@@ -2531,13 +2531,21 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             logger.warning("Regarding multimodal models, vLLM currently "
                            "only supports adding LoRA to language model.")
 
+        # Run LoRA weights/masks in the runtime model dtype without
+        # mutating the user-visible lora_config.
+        lora_config = copy.copy(vllm_config.lora_config)
+        lora_config.lora_dtype = self.dtype
+        lora_vllm_config = copy.copy(vllm_config)
+        lora_vllm_config.lora_config = lora_config
+        self.lora_config = lora_config
+
         # Add LoRA Manager to the Model Runner
         self.lora_manager = LRUCacheWorkerLoRAManager(
-            vllm_config,
+            lora_vllm_config,
             device,
             model.embedding_modules,
         )
-        return self.lora_manager.create_lora_manager(model, vllm_config)
+        return self.lora_manager.create_lora_manager(model, lora_vllm_config)
 
     def set_active_loras(self, lora_requests: set[LoRARequest], lora_mapping: LoRAMapping) -> None:
         if not self.lora_manager:
