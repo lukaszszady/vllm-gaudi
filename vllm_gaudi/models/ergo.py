@@ -11,7 +11,9 @@ from vllm.models.ergo.nvidia import attention as ergo_attention
 from vllm.models.ergo.nvidia import model as ergo_model
 from vllm.models.ergo.nvidia import moe as ergo_moe
 
-from vllm_gaudi.ops.hpu_ergo_moe import ergo_route, ergo_routed_experts
+import vllm_gaudi.envs as gaudi_envs
+from vllm_gaudi.extension.runtime import get_config
+from vllm_gaudi.ops.hpu_ergo_moe import ergo_moe_chunk_size, ergo_mxfp4_moe, ergo_route, ergo_routed_experts
 
 
 def _rms_scale(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -77,6 +79,8 @@ class HpuErgoMoE(ergo_moe.ErgoMoE):
         assert not self.is_sequence_parallel, "Ergo on HPU does not support sequence-parallel MoE"
         assert self.experts.routed_experts.expert_map is None or self._linear_expert_map(), \
             "Ergo on HPU needs a linear expert placement"
+        self.moe_impl = gaudi_envs.VLLM_ERGO_MOE_IMPL
+        assert self.moe_impl in ("fused", "dense"), f"VLLM_ERGO_MOE_IMPL must be fused or dense, got {self.moe_impl!r}"
 
     def _linear_expert_map(self) -> bool:
         local = self.experts.routed_experts.expert_map
@@ -89,17 +93,37 @@ class HpuErgoMoE(ergo_moe.ErgoMoE):
         logits = x.float() @ self.gate_kernel.float().t()
         topk_weights, topk_ids = ergo_route(logits, self.router_bias, self.top_k, self.routed_scaling_factor)
         experts_min = routed_experts.moe_config.ep_rank * routed_experts.local_num_experts
-        routed = ergo_routed_experts(x,
-                                     topk_ids,
-                                     topk_weights,
-                                     routed_experts.w13_weight,
-                                     routed_experts.w13_weight_scale,
-                                     routed_experts.w2_weight,
-                                     routed_experts.w2_weight_scale,
-                                     routed_experts.expert_output_norm_scale,
-                                     experts_min,
-                                     self.eps,
-                                     emulate_mxfp8=routed_experts.moe_config.qat_activation_key is not None)
+        emulate_mxfp8 = routed_experts.moe_config.qat_activation_key is not None
+        if self.moe_impl == "fused":
+            up, down, up_scale, down_scale, norm_scale = routed_experts.ergo_expert_views
+            config = get_config()
+            routed = ergo_mxfp4_moe(x,
+                                    topk_ids,
+                                    topk_weights,
+                                    up,
+                                    down,
+                                    up_scale,
+                                    down_scale,
+                                    norm_scale,
+                                    experts_min,
+                                    experts_min + routed_experts.local_num_experts - 1,
+                                    self.eps,
+                                    chunk_size=ergo_moe_chunk_size(x.shape[0] * self.top_k, config.moe_chunk,
+                                                                   config.moe_token_boundary),
+                                    total_experts=routed_experts.global_num_experts,
+                                    mxfp8_input=emulate_mxfp8)
+        else:
+            routed = ergo_routed_experts(x,
+                                         topk_ids,
+                                         topk_weights,
+                                         routed_experts.w13_weight,
+                                         routed_experts.w13_weight_scale,
+                                         routed_experts.w2_weight,
+                                         routed_experts.w2_weight_scale,
+                                         routed_experts.expert_output_norm_scale,
+                                         experts_min,
+                                         self.eps,
+                                         emulate_mxfp8=emulate_mxfp8)
         if routed_experts.moe_config.moe_parallel_config.ep_size > 1:
             routed = tensor_model_parallel_all_reduce(routed)
         return routed, shared

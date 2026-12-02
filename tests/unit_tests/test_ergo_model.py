@@ -147,3 +147,46 @@ def test_moe_expert_map_must_be_linear():
     check = ergo.HpuErgoMoE._linear_expert_map
     assert check(moe_with([-1, -1, 0, 1, -1]))
     assert not check(moe_with([0, -1, 1, -1]))
+
+
+@pytest.mark.parametrize("impl", ["fused", "dense"])
+def test_moe_forward_selects_the_implementation(monkeypatch, impl):
+    calls = {}
+
+    def fused(x, ids, weights, up, down, up_scale, down_scale, norm_scale, lo, hi, eps, **kwargs):
+        calls["fused"] = dict(lo=lo, hi=hi, up=up, **kwargs)
+        return torch.zeros_like(x)
+
+    def dense(x, *args, **kwargs):
+        calls["dense"] = True
+        return torch.zeros_like(x)
+
+    monkeypatch.setattr(ergo, "ergo_mxfp4_moe", fused)
+    monkeypatch.setattr(ergo, "ergo_routed_experts", dense)
+    monkeypatch.setattr(ergo, "get_config",
+                        lambda: types.SimpleNamespace(moe_chunk=[32, 512], moe_token_boundary=[64, 10**6]))
+    views = (("u0", "u1"), ("d0", "d1"), ("us0", "us1"), ("ds0", "ds1"), torch.ones(2, 8))
+    routed = types.SimpleNamespace(moe_config=types.SimpleNamespace(
+        ep_rank=1, qat_activation_key=None, moe_parallel_config=types.SimpleNamespace(ep_size=1)),
+                                   local_num_experts=2,
+                                   global_num_experts=8,
+                                   ergo_expert_views=views,
+                                   w13_weight=None,
+                                   w13_weight_scale=None,
+                                   w2_weight=None,
+                                   w2_weight_scale=None,
+                                   expert_output_norm_scale=None)
+    moe = types.SimpleNamespace(moe_impl=impl,
+                                top_k=2,
+                                eps=1e-6,
+                                routed_scaling_factor=1.0,
+                                router_bias=torch.zeros(8),
+                                gate_kernel=torch.randn(8, 8),
+                                experts=types.SimpleNamespace(routed_experts=routed),
+                                _shared_expert=lambda x: x)
+    out, shared = ergo.HpuErgoMoE.forward(moe, torch.randn(40, 8))
+    assert out.shape == shared.shape == (40, 8)
+    if impl == "dense":
+        assert calls == {"dense": True}
+    else:
+        assert calls["fused"] == dict(lo=2, hi=3, up=("u0", "u1"), chunk_size=512, total_experts=8, mxfp8_input=False)

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     VLLM_HPU_MOE_GATHER_VERIFY: bool = False
     VLLM_COMPACT_GDN: bool = False
     HPU_KIMI_SITU_IMPL: str = "exact"
+    VLLM_ERGO_MOE_IMPL: str = "fused"
     HPU_KIMI_VIT_DP: bool = False
     HPU_KIMI_PREFILL_MERGE: bool = False
     HPU_KIMI_KDA_PREFILL_CHUNK: str = "64,16"
@@ -127,6 +128,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # weights dequantized per expert chunk); "silu" maps SiTU to silu in the fused kernel (fast, APPROXIMATE).
     "HPU_KIMI_SITU_IMPL":
     lambda: os.environ.get("HPU_KIMI_SITU_IMPL", "exact").strip().lower(),
+
+    # Ergo routed experts: "fused" runs the native MXFP4 MoE op, "dense" the PyTorch reference.
+    "VLLM_ERGO_MOE_IMPL":
+    lambda: os.environ.get("VLLM_ERGO_MOE_IMPL", "fused").strip().lower(),
 
     # Kimi-K3 video: shard the video chunks of the vision tower across the TP ranks
     "HPU_KIMI_VIT_DP":
