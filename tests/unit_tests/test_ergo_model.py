@@ -138,6 +138,18 @@ def test_config_gets_the_sliding_window_fields():
     assert len(set(config.layer_types)) > 1
 
 
+def test_model_config_adds_no_logits_processor():
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    from vllm_gaudi.models.ergo_config import patch_ergo_model_config
+
+    patch_ergo_model_config()
+    patch_ergo_model_config()
+    model_config = types.SimpleNamespace(skip_tokenizer_init=False, tokenizer_mode="ergo", logits_processors=None)
+    MODELS_CONFIG_MAP["ErgoForCausalLM"].verify_and_update_model_config(model_config)
+    assert not model_config.logits_processors
+
+
 def test_moe_expert_map_must_be_linear():
 
     def moe_with(expert_map):

@@ -99,8 +99,9 @@ def register_model():
     # Registered lazily: the module imports the upstream Ergo model, which only exists in vLLM builds that ship it.
     ModelRegistry.register_model("ErgoForCausalLM", "vllm_gaudi.models.ergo:HpuErgoForCausalLM")
 
-    from vllm_gaudi.models.ergo_config import patch_ergo_config
+    from vllm_gaudi.models.ergo_config import patch_ergo_config, patch_ergo_model_config
     patch_ergo_config()
+    patch_ergo_model_config()
 
     import vllm_gaudi.models.gptoss_mxfp4  # noqa: F401
     import vllm_gaudi.models.qwen3_next  # noqa: F401
