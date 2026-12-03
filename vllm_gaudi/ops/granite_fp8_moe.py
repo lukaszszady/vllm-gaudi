@@ -17,6 +17,7 @@ VLLM_GRANITE_FP8_MOE_STACKED selects what replaces the patched op after the conv
 The scale tensors themselves are not touched: with runtime scale patching (the vllm-gaudi default) they are
 CPU tensors that the bridge patches into the recipe at launch, and all layers keep sharing their recipes.
 """
+import math
 import os
 
 import torch
@@ -47,9 +48,27 @@ _TAIL_TABLE_FILE = os.environ.get("VLLM_GRANITE_MOE_TAIL_TABLE", "")
 _TAIL_TABLE = None
 if _TAIL_TABLE_FILE:
     import json
-    import math
     with open(_TAIL_TABLE_FILE) as _f:
         _TAIL_TABLE = json.load(_f)
+# Custom ops work, H1 (VLLM_G4C_MOE_DENSE=1): in decode-sized batches (VLLM_G4C_MOE_DENSE_MIN_T <= rows <= 64) the
+# experts run without the op, as two batched fp8 GEMMs over all experts on the stacked weights, every token through
+# every expert. A decode batch fits into one expert slot of the op anyway, and a static graph cannot skip the
+# experts that get no token; the routed rows are the same GEMM rows as in the op (one weight scale per kind in the
+# layer), the others are dropped by the weighted sum. Graph: w12 GEMM [E] x [T, H] . [H, 2I] (A broadcast), silu(gate)
+# * up cast to fp8 with the intermediate scale, w3 GEMM [E] x [T, I] . [I, H], weighted sum of the routed rows in
+# the order of the routes. Without the op the graph compiler schedules plain GEMMs (no chunk interleave, no
+# multiplexer of 72 scale tensors), and the routing is off the critical path (only the weighted sum needs it).
+# The weighted sum (VLLM_G4C_MOE_DENSE_WSUM): "stock" = custom_op::cop_moe_wsum, the stock kernel of the op
+# (weighted_sum_reduction) with chunk = expert and row = token (cop_ops of VLLM_MAMBA_SSM_KERNEL_LIB); "torch" =
+# gather and float32 sum (bit-identical as well, but slow). Needs equal scales per kind in a layer (quant/qu) and
+# power-of-two intermediate scales; a layer without them keeps the op.
+DENSE = os.environ.get("VLLM_G4C_MOE_DENSE", "0") == "1"
+DENSE_MIN_T = int(os.environ.get("VLLM_G4C_MOE_DENSE_MIN_T", "16"))
+DENSE_MAX_T = 64
+DENSE_WSUM = os.environ.get("VLLM_G4C_MOE_DENSE_WSUM", "stock")
+# PT_HPU_GRANITE_MOE_ROUTE_T (POC layer) makes the top-k kernel write the expert ids in transposed order for the
+# op's router; the dense path reads them in order, so the two do not go together in the same batch sizes.
+_ROUTE_T = int(os.environ.get("PT_HPU_GRANITE_MOE_ROUTE_T", "0") or 0)
 
 
 def _total_experts_hint(first_unused: int, tokens: int, top_k: int, local_experts: int) -> tuple[int, int]:
@@ -125,6 +144,49 @@ class StackedFp8MoE(torch.nn.Module):
         # Stage 5: hint of the first unused chunk for decode batches of tail_tokens rows (set by install()).
         self.tail_tokens = 0
         self.tail_total_experts = 0
+        # H1: one scale tensor per kind for the dense path (the first of the list when all values are equal).
+        self.dense = False
+        self.dense_why = ""
+        if DENSE:
+            first = {k: lists[k][0] for k in lists}
+            values = {k: {_scalar(s) for s in lists[k]} for k in lists}
+            mid = _scalar(first["intermediate"])
+            if _ROUTE_T >= DENSE_MIN_T:
+                self.dense_why = f"PT_HPU_GRANITE_MOE_ROUTE_T={_ROUTE_T} (ids in transposed order)"
+            elif any(len(v) != 1 for v in values.values()):
+                self.dense_why = "scales differ between the experts"
+            elif mid <= 0 or math.log2(mid) != int(math.log2(mid)):
+                self.dense_why = f"intermediate scale {mid} is not a power of two"
+            else:
+                self.dense = True
+                self.d_w12, self.d_w3, self.d_mid = first["w12"], first["w3"], first["intermediate"]
+                # 1 / scale for the cast to fp8, exact for a power of two, same dtype and device as the scale
+                self.d_mid_inv = torch.reciprocal(self.d_mid.float()).to(self.d_mid.dtype)
+                top_k = 10
+                self.register_buffer("d_rows", torch.arange(DENSE_MAX_T, dtype=torch.int32).view(-1, 1).expand(
+                    DENSE_MAX_T, top_k).contiguous().to(self.w12.device), persistent=False)
+                if DENSE_WSUM == "stock":
+                    from vllm_gaudi.ops import g4_custom_ops
+                    g4_custom_ops.load()
+                    if not g4_custom_ops.has("cop_moe_wsum"):
+                        self.dense, self.dense_why = False, "custom_op::cop_moe_wsum missing (cop_ops not loaded)"
+
+    def _dense(self, hidden_states, expert_routing_table, router_weights):
+        """H1: the experts as two batched fp8 GEMMs over all experts (see DENSE)."""
+        T = hidden_states.shape[0]
+        x = self._dispatch(self.quant_input(hidden_states))
+        dt = hidden_states.dtype
+        y12 = torch.ops.hpu.fp8_gemm_v2(x, False, self.w12, False, None, dt, self.scale_input, self.d_w12, None, False)
+        inter = y12.shape[-1] // 2
+        act = torch.nn.functional.silu(y12[..., :inter]) * y12[..., inter:]
+        a8 = torch.ops.hpu.cast_to_fp8_v2(act, self.d_mid_inv, False, False, torch.float8_e4m3fn)[0]
+        y = torch.ops.hpu.fp8_gemm_v2(a8, False, self.w3, False, None, dt, self.d_mid, self.d_w3, None, False)
+        k = expert_routing_table.shape[1]
+        rows = self.d_rows[:T, :k]
+        if DENSE_WSUM == "stock":
+            return torch.ops.custom_op.cop_moe_wsum(y, router_weights, expert_routing_table.to(torch.int32), rows)
+        sel = y[expert_routing_table, rows.to(torch.int64)]
+        return (sel.float() * router_weights.float().unsqueeze(-1)).sum(1).to(dt)
 
     def _scales(self, kind: str):
         shared = self._scale_shared.get(kind)
@@ -133,6 +195,8 @@ class StackedFp8MoE(torch.nn.Module):
     def forward(self, hidden_states, expert_routing_table, router_weights, permuted_weights=True, activation="silu"):
         if HOST_PROBE == "nomoe" and hidden_states.shape[0] <= _HOST_PROBE_MAX_ROWS:
             return torch.zeros_like(hidden_states)
+        if self.dense and DENSE_MIN_T <= hidden_states.shape[0] <= DENSE_MAX_T:
+            return self._dense(hidden_states, expert_routing_table, router_weights)
         qinput = self._dispatch(self.quant_input(hidden_states))
         extra = self._extra_kwargs(qinput.shape[0], activation=activation)
         if self.tail_total_experts and qinput.shape[0] == self.tail_tokens:
@@ -172,6 +236,7 @@ def install(model: torch.nn.Module) -> int:
     if not ENABLED:
         return 0
     done, skipped, non_uniform, inputs, tail_hints = 0, {}, [], set(), []
+    dense_on, dense_off = 0, {}
     for name, parent in list(model.named_modules()):
         op = getattr(parent, "moe_op", None)
         if op is None or isinstance(op, StackedFp8MoE):
@@ -191,6 +256,10 @@ def install(model: torch.nn.Module) -> int:
                 new.tail_tokens = tokens if new.tail_total_experts else 0
                 tail_hints.append(f"{done}:{got}")
         done += 1
+        if new.dense:
+            dense_on += 1
+        elif DENSE:
+            dense_off[new.dense_why] = dense_off.get(new.dense_why, 0) + 1
         inputs.add(new.graph_inputs)
         non_uniform += [f"{name}: {x}" for x in new.non_uniform]
     logger.info("Granite FP8 MoE: %d ops with stacked weights (mode %s), graph inputs per op %s instead of %s%s",
@@ -198,6 +267,10 @@ def install(model: torch.nn.Module) -> int:
     if non_uniform:
         logger.warning("Granite FP8 MoE: %d scale lists are not uniform and stay per expert, e.g. %s", len(non_uniform),
                        "; ".join(non_uniform[:3]))
+    if DENSE:
+        logger.info("Granite FP8 MoE: dense experts (VLLM_G4C_MOE_DENSE) for %d <= rows <= %d in %d of %d layers, "
+                    "weighted sum %s%s", DENSE_MIN_T, DENSE_MAX_T, dense_on, done, DENSE_WSUM,
+                    f", op kept: {dense_off}" if dense_off else "")
     if _TAIL_TABLE is not None:
         logger.info("Granite FP8 MoE: first unused chunk per layer from %s (layer:X): %s", _TAIL_TABLE_FILE,
                     " ".join(tail_hints) or "none")
