@@ -57,19 +57,11 @@ class StackedFp8MoE(torch.nn.Module):
                          experts_max=self.experts_max)
 
 
-def _eligible(op) -> str | None:
-    """None if the patched op can be replaced, otherwise the reason why not."""
-    if type(op).__name__ != "PatchedVllmMixtureOfExpertsOp":
-        return "not PatchedVllmMixtureOfExpertsOp"
-    if getattr(op, "is_dynamic_quantization", False):
-        return "dynamic quantization"
-    if getattr(op, "bias", None) is not None:
-        return "expert bias"
-    if getattr(op.orig_mod, "moe_n_slice", 1) != 1:
-        return "sliced experts"
-    if not all(hasattr(op, a) for a in ("quant_input", "dynamic_moe_op", "scale_input", "scale_intermediate")):
-        return "not in quantize mode"
-    return None
+def _eligible(op) -> bool:
+    """Static-scale, bias-free, single-slice INC MoE op in quantize mode."""
+    return (type(op).__name__ == "PatchedVllmMixtureOfExpertsOp" and not getattr(op, "is_dynamic_quantization", False)
+            and getattr(op, "bias", None) is None and getattr(op.orig_mod, "moe_n_slice", 1) == 1
+            and all(hasattr(op, a) for a in ("quant_input", "dynamic_moe_op", "scale_input", "scale_intermediate")))
 
 
 def install(model: torch.nn.Module) -> int:
@@ -77,9 +69,7 @@ def install(model: torch.nn.Module) -> int:
     done = 0
     for parent in list(model.modules()):
         op = getattr(parent, "moe_op", None)
-        if op is None or isinstance(op, StackedFp8MoE):
-            continue
-        if _eligible(op) is None:
+        if op is not None and _eligible(op):
             parent.moe_op = StackedFp8MoE(op)
             # Releases the old per-expert storage in lazy mode.
             htorch.core.mark_step()
