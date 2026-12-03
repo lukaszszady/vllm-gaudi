@@ -66,6 +66,11 @@ DENSE = os.environ.get("VLLM_G4C_MOE_DENSE", "0") == "1"
 DENSE_MIN_T = int(os.environ.get("VLLM_G4C_MOE_DENSE_MIN_T", "16"))
 DENSE_MAX_T = 64
 DENSE_WSUM = os.environ.get("VLLM_G4C_MOE_DENSE_WSUM", "stock")
+# VLLM_G4C_MOE_DENSE_ORDER=router_first: the expert GEMMs take the quantized hidden states through
+# custom_op::cop_copy_dep (a bit-exact copy with the routing table as an input it does not read). Without it the graph
+# compiler queues the router GEMM and the top-k kernel after the expert GEMMs, and they delay the weighted sum at the
+# end of the layer (profile cop_h1_3_dec: about 30 us per layer from the end of the w3 GEMM to the end of the layer).
+DENSE_ORDER = os.environ.get("VLLM_G4C_MOE_DENSE_ORDER", "")
 # PT_HPU_GRANITE_MOE_ROUTE_T (POC layer) makes the top-k kernel write the expert ids in transposed order for the
 # op's router; the dense path reads them in order, so the two do not go together in the same batch sizes.
 _ROUTE_T = int(os.environ.get("PT_HPU_GRANITE_MOE_ROUTE_T", "0") or 0)
@@ -165,16 +170,22 @@ class StackedFp8MoE(torch.nn.Module):
                 top_k = 10
                 self.register_buffer("d_rows", torch.arange(DENSE_MAX_T, dtype=torch.int32).view(-1, 1).expand(
                     DENSE_MAX_T, top_k).contiguous().to(self.w12.device), persistent=False)
-                if DENSE_WSUM == "stock":
+                need = (["cop_moe_wsum"] if DENSE_WSUM == "stock" else []) + (
+                    ["cop_copy_dep"] if DENSE_ORDER == "router_first" else [])
+                if need:
                     from vllm_gaudi.ops import g4_custom_ops
                     g4_custom_ops.load()
-                    if not g4_custom_ops.has("cop_moe_wsum"):
-                        self.dense, self.dense_why = False, "custom_op::cop_moe_wsum missing (cop_ops not loaded)"
+                    missing = [n for n in need if not g4_custom_ops.has(n)]
+                    if missing:
+                        self.dense, self.dense_why = False, f"custom ops missing (cop_ops not loaded): {missing}"
 
     def _dense(self, hidden_states, expert_routing_table, router_weights):
         """H1: the experts as two batched fp8 GEMMs over all experts (see DENSE)."""
         T = hidden_states.shape[0]
         x = self._dispatch(self.quant_input(hidden_states))
+        ids32 = expert_routing_table.to(torch.int32)
+        if DENSE_ORDER == "router_first":
+            x = torch.ops.custom_op.cop_copy_dep(x, ids32)
         dt = hidden_states.dtype
         y12 = torch.ops.hpu.fp8_gemm_v2(x, False, self.w12, False, None, dt, self.scale_input, self.d_w12, None, False)
         inter = y12.shape[-1] // 2
@@ -184,7 +195,7 @@ class StackedFp8MoE(torch.nn.Module):
         k = expert_routing_table.shape[1]
         rows = self.d_rows[:T, :k]
         if DENSE_WSUM == "stock":
-            return torch.ops.custom_op.cop_moe_wsum(y, router_weights, expert_routing_table.to(torch.int32), rows)
+            return torch.ops.custom_op.cop_moe_wsum(y, router_weights, ids32, rows)
         sel = y[expert_routing_table, rows.to(torch.int64)]
         return (sel.float() * router_weights.float().unsqueeze(-1)).sum(1).to(dt)
 
@@ -269,7 +280,7 @@ def install(model: torch.nn.Module) -> int:
                        "; ".join(non_uniform[:3]))
     if DENSE:
         logger.info("Granite FP8 MoE: dense experts (VLLM_G4C_MOE_DENSE) for %d <= rows <= %d in %d of %d layers, "
-                    "weighted sum %s%s", DENSE_MIN_T, DENSE_MAX_T, dense_on, done, DENSE_WSUM,
+                    "weighted sum %s, order %s%s", DENSE_MIN_T, DENSE_MAX_T, dense_on, done, DENSE_WSUM, DENSE_ORDER or "-",
                     f", op kept: {dense_off}" if dense_off else "")
     if _TAIL_TABLE is not None:
         logger.info("Granite FP8 MoE: first unused chunk per layer from %s (layer:X): %s", _TAIL_TABLE_FILE,
