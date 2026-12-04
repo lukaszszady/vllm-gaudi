@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     HPU_KIMI_KDA_INTRA_SUB_CHUNK: str = "0"
     VLLM_HPU_TWO_STAGE_TOPK: bool = True
     VLLM_HPU_MIN_PREFILL_CHUNK: str = ""
+    VLLM_WHOLE_PROMPT_PREFILL: bool = False
 
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
@@ -157,6 +158,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (integer, empty or 0 = off)
     "VLLM_HPU_MIN_PREFILL_CHUNK":
     lambda: os.environ.get("VLLM_HPU_MIN_PREFILL_CHUNK", ""),
+
+    # Async scheduler: a prompt (or the rest of one) that would fit into a fresh step is not split, it waits
+    # for the next step (timeout risk if the budget is nearly full of other work)
+    "VLLM_WHOLE_PROMPT_PREFILL":
+    lambda: os.environ.get("VLLM_WHOLE_PROMPT_PREFILL", "0").strip().lower() in ("1", "true"),
 }
 
 # end-env-vars-definition

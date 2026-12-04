@@ -59,23 +59,37 @@ class HPUAsyncScheduler(HPUScheduler, AsyncScheduler):
     def _reserve_prefill_lookahead(self, request: Request, num_computed_tokens: int, num_new_tokens: int) -> int:
         """HPU override: with ``VLLM_HPU_MIN_PREFILL_CHUNK`` set, defer a waiting
         request whose first chunk would be smaller than
-        min(threshold, remaining tokens) while another prefill is in the step.
+        min(threshold, remaining tokens) while another prefill is in the step;
+        with ``VLLM_WHOLE_PROMPT_PREFILL`` set, defer any request whose remaining
+        prompt fits into a fresh step but not into this one.
 
         The HPU runner executes each prefill of a hybrid model as a separate
         pass, so a small head chunk in the leftover budget costs a full extra
         pass. Returning 0 makes the base scheduler requeue the request for the
-        next step. Running requests and lone prefills are never deferred.
+        next step. The min-chunk rule defers only waiting requests and only
+        while another prefill is in the step; the whole-prompt rule defers any
+        request, but its remaining prompt always fits the next step, so it
+        cannot starve.
         """
         num_new_tokens = super()._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
-        min_chunk = self._min_prefill_chunk
-        if min_chunk == 0 or num_new_tokens == 0:
+        if num_new_tokens == 0:
             return num_new_tokens
-        remaining = request.num_tokens - num_computed_tokens
-        if (request.status != RequestStatus.RUNNING and num_new_tokens < min(min_chunk, remaining)
-                and any(r.request_id in self._step_prefill_req_ids for r in self.running)):
-            return 0
-        if remaining > 1:
-            self._step_prefill_req_ids.add(request.request_id)
+        min_chunk = self._min_prefill_chunk
+        if min_chunk > 0:
+            remaining = request.num_tokens - num_computed_tokens
+            if (request.status != RequestStatus.RUNNING and num_new_tokens < min(min_chunk, remaining)
+                    and any(r.request_id in self._step_prefill_req_ids for r in self.running)):
+                return 0
+            if remaining > 1:
+                self._step_prefill_req_ids.add(request.request_id)
+        # VLLM_WHOLE_PROMPT_PREFILL: a request whose remaining prompt would not be prefilled whole in
+        # this step is deferred so the rest goes into one pass of a fresh step (a small head chunk
+        # plus a second prefill pass is more expensive on HPU). Applies only to the split shape
+        # (num_new_tokens < remaining); a prompt that fits whole is scheduled normally.
+        if gaudi_envs.VLLM_WHOLE_PROMPT_PREFILL:
+            remaining = request.num_tokens - num_computed_tokens
+            if num_new_tokens < remaining <= self.max_num_scheduled_tokens - self.max_num_running_reqs:
+                return 0
         return num_new_tokens
 
     def _update_requests_with_invalid_blocks(
