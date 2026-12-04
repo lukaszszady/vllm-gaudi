@@ -219,6 +219,22 @@ def test_forward_flattens_batch_and_sequence_dims():
     assert seen == {"ids": (8, ), "pos": (8, )}
 
 
+def test_load_weights_derives_the_residual_coefficients():
+
+    class Fake(ergo.HpuErgoForCausalLM):
+
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.layer = ergo.ergo_norm.ErgoResidual(4)
+
+    model = Fake()
+    scale = torch.tensor([-2.0, 0.0, 0.5, 3.0])
+    model.load_weights(iter([("layer.scale", scale)]))
+    sigmoid = torch.sigmoid(scale)
+    torch.testing.assert_close(model.layer.branch_coefficient, sigmoid)
+    torch.testing.assert_close(model.layer.residual_coefficient, torch.sqrt(1 - sigmoid * sigmoid))
+
+
 def test_config_gets_the_sliding_window_fields():
     from vllm_gaudi.models.ergo_config import patch_ergo_config
 
