@@ -162,7 +162,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Call htorch.core.mark_step before HPU collectives (workaround for
     # PT_HPU_ENABLE_LAZY_COLLECTIVES); "0" skips it
     "VLLM_HPU_COLLECTIVE_MARK_STEP":
-    lambda: os.environ.get("VLLM_HPU_COLLECTIVE_MARK_STEP", "1").strip().lower() in ("1", "true"),
+    lambda: os.environ.get("VLLM_HPU_COLLECTIVE_MARK_STEP", "1").lower() not in ("0", "false"),
 }
 
 # end-env-vars-definition
