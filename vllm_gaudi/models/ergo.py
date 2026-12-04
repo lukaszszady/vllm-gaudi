@@ -10,6 +10,7 @@ from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.models.ergo.nvidia import attention as ergo_attention
 from vllm.models.ergo.nvidia import model as ergo_model
 from vllm.models.ergo.nvidia import moe as ergo_moe
+from vllm.models.ergo.nvidia import norm as ergo_norm
 
 import vllm_gaudi.envs as gaudi_envs
 from vllm_gaudi.extension.logger import logger
@@ -170,3 +171,11 @@ class HpuErgoForCausalLM(ergo_model.ErgoForCausalLM):
         if positions is not None and positions.dim() == 2:
             positions = positions.reshape(-1)
         return super().forward(input_ids, positions, intermediate_tensors, inputs_embeds)
+
+    def load_weights(self, weights):
+        loaded = super().load_weights(weights)
+        # the HPU loader skips per-module hooks; ErgoResidual derives its coefficients in this one
+        for module in self.modules():
+            if isinstance(module, ergo_norm.ErgoResidual):
+                module.process_weights_after_loading()
+        return loaded
