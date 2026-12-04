@@ -283,8 +283,27 @@ def test_moe_rejects_tensor_parallel_experts_without_expert_parallelism(monkeypa
         ergo.HpuErgoMoE.__init__(moe)
 
 
+@pytest.mark.parametrize("key, env, expected", [("k", True, True), ("k", False, False), (None, True, False),
+                                                (None, False, False)])
+def test_moe_mxfp8_emulation_follows_the_checkpoint_unless_disabled(monkeypatch, key, env, expected):
+
+    def fake_init(self, *args, **kwargs):
+        self.is_sequence_parallel = False
+        self.tp_experts = False
+        config = types.SimpleNamespace(moe_parallel_config=types.SimpleNamespace(dp_size=1), qat_activation_key=key)
+        self.experts = types.SimpleNamespace(
+            routed_experts=types.SimpleNamespace(moe_config=config, expert_map=None, local_num_experts=2))
+
+    monkeypatch.setattr(ergo.ergo_moe.ErgoMoE, "__init__", fake_init)
+    monkeypatch.setattr(ergo.gaudi_envs, "VLLM_ERGO_MXFP8_EMULATION", env)
+    moe = ergo.HpuErgoMoE.__new__(ergo.HpuErgoMoE)
+    ergo.HpuErgoMoE.__init__(moe)
+    assert moe.emulate_mxfp8 is expected
+
+
 @pytest.mark.parametrize("impl", ["fused", "dense"])
-def test_moe_forward_selects_the_implementation(monkeypatch, impl):
+@pytest.mark.parametrize("emulate", [False, True])
+def test_moe_forward_selects_the_implementation(monkeypatch, impl, emulate):
     calls = {}
 
     def fused(x, ids, weights, up, down, up_scale, down_scale, norm_scale, lo, hi, eps, **kwargs):
@@ -294,6 +313,7 @@ def test_moe_forward_selects_the_implementation(monkeypatch, impl):
 
     def dense(x, ids, *args, **kwargs):
         calls["dense"] = True
+        calls["emulate_mxfp8"] = kwargs["emulate_mxfp8"]
         calls["ids"] = ids
         return torch.zeros_like(x)
 
@@ -317,6 +337,7 @@ def test_moe_forward_selects_the_implementation(monkeypatch, impl):
                                    w2_weight_scale=None,
                                    expert_output_norm_scale=None)
     moe = types.SimpleNamespace(moe_impl=impl,
+                                emulate_mxfp8=emulate,
                                 top_k=2,
                                 experts_min=2,
                                 experts_max=3,
@@ -332,5 +353,6 @@ def test_moe_forward_selects_the_implementation(monkeypatch, impl):
     assert torch.equal(calls["ids"], (scores + router_bias).topk(2, dim=-1)[1])
     if impl == "dense":
         assert calls["dense"] is True
+        assert calls["emulate_mxfp8"] is emulate
     else:
-        assert calls["fused"] == dict(lo=2, hi=3, up=("u0", "u1"), chunk_size=512, total_experts=8, mxfp8_input=False)
+        assert calls["fused"] == dict(lo=2, hi=3, up=("u0", "u1"), chunk_size=512, total_experts=8, mxfp8_input=emulate)

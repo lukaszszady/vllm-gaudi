@@ -12,6 +12,7 @@ from vllm.models.ergo.nvidia import model as ergo_model
 from vllm.models.ergo.nvidia import moe as ergo_moe
 
 import vllm_gaudi.envs as gaudi_envs
+from vllm_gaudi.extension.logger import logger
 from vllm_gaudi.extension.runtime import get_config
 from vllm_gaudi.ops.hpu_ergo_moe import (ergo_expert_views, ergo_moe_chunk_size, ergo_mxfp4_moe, ergo_route,
                                          ergo_routed_experts)
@@ -96,6 +97,11 @@ class HpuErgoMoE(ergo_moe.ErgoMoE):
         self.experts_min, self.experts_max = self._local_expert_range()
         self.moe_impl = gaudi_envs.VLLM_ERGO_MOE_IMPL
         assert self.moe_impl in ("fused", "dense"), f"VLLM_ERGO_MOE_IMPL must be fused or dense, got {self.moe_impl!r}"
+        checkpoint_key = self.experts.routed_experts.moe_config.qat_activation_key is not None
+        self.emulate_mxfp8 = checkpoint_key and gaudi_envs.VLLM_ERGO_MXFP8_EMULATION
+        reason = ("checkpoint has no activation key" if not checkpoint_key else
+                  "VLLM_ERGO_MXFP8_EMULATION=0" if not self.emulate_mxfp8 else "checkpoint activation key")
+        logger().info_once("Ergo MXFP8 activation emulation is %s (%s).", "on" if self.emulate_mxfp8 else "off", reason)
 
     def _local_expert_range(self) -> tuple[int, int]:
         routed_experts = self.experts.routed_experts
@@ -113,7 +119,6 @@ class HpuErgoMoE(ergo_moe.ErgoMoE):
         routed_experts = self.experts.routed_experts
         logits = x.float() @ self.gate.weight.float().t()
         topk_weights, topk_ids = ergo_route(logits, self.router_bias, self.top_k, self.routed_scaling_factor)
-        emulate_mxfp8 = routed_experts.moe_config.qat_activation_key is not None
         if self.moe_impl == "fused":
             up, down, up_scale, down_scale, norm_scale = ergo_expert_views(routed_experts)
             config = get_config()
@@ -131,7 +136,7 @@ class HpuErgoMoE(ergo_moe.ErgoMoE):
                                     chunk_size=ergo_moe_chunk_size(x.shape[0] * self.top_k, config.moe_chunk,
                                                                    config.moe_token_boundary),
                                     total_experts=routed_experts.global_num_experts,
-                                    mxfp8_input=emulate_mxfp8)
+                                    mxfp8_input=self.emulate_mxfp8)
         else:
             routed = ergo_routed_experts(x,
                                          topk_ids,
@@ -143,7 +148,7 @@ class HpuErgoMoE(ergo_moe.ErgoMoE):
                                          routed_experts.expert_output_norm_scale,
                                          self.experts_min,
                                          self.eps,
-                                         emulate_mxfp8=emulate_mxfp8)
+                                         emulate_mxfp8=self.emulate_mxfp8)
         if routed_experts.moe_config.moe_parallel_config.ep_size > 1:
             routed = tensor_model_parallel_all_reduce(routed)
         return routed, shared
