@@ -11,7 +11,11 @@ from vllm.distributed.parallel_state import GroupCoordinator, get_dp_group, get_
 
 import habana_frameworks.torch as htorch  # noqa: F401
 
+from vllm_gaudi import envs
 from vllm_gaudi.v1.worker.hpu_dp_utils import get_hpu_dp_metadata
+
+# Read once at import; off means the pre-collective mark_step workaround below is skipped.
+_COLLECTIVE_MARK_STEP = envs.VLLM_HPU_COLLECTIVE_MARK_STEP
 
 
 def _compile_on_one_rank() -> bool:
@@ -57,7 +61,8 @@ class HpuCommunicator(DeviceCommunicatorBase):
         # FIXME(kzawora): this is a workaround for a bug in Habana PT bridge
         # occurring when PT_HPU_ENABLE_LAZY_COLLECTIVES=true env var is used
         # (which is required for tensor parallel HPUGraph inference)
-        htorch.core.mark_step()
+        if _COLLECTIVE_MARK_STEP:
+            htorch.core.mark_step()
         if torch.compiler.is_compiling() and self.device_group_name is not None:
             # Emit the ops dynamo would remap dist.all_reduce to, but skip the remap itself: it inlines
             # _functional_collectives, whose group resolution reads compile_on_one_rank from a ConfigModule
@@ -82,7 +87,8 @@ class HpuCommunicator(DeviceCommunicatorBase):
         output_size = (input_size[0] * world_size, ) + input_size[1:]
         output_tensor = torch.empty(output_size, dtype=input_.dtype, device=input_.device)
         # All-gather.
-        htorch.core.mark_step()
+        if _COLLECTIVE_MARK_STEP:
+            htorch.core.mark_step()
         dist.all_gather_into_tensor(output_tensor, input_, group=self.device_group)
         # Reshape
         output_tensor = output_tensor.reshape((world_size, ) + input_size)
