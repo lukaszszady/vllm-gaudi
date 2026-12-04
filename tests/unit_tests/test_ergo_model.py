@@ -20,6 +20,32 @@ def _rms_norm(row, weight):
     return row / math.sqrt(float(row.square().mean()) + EPS) * weight
 
 
+def _norm_rope_row(row, weight, cos=None, sin=None):
+    """One head in fp64, no intermediate rounding."""
+    n = _rms_norm(row.double(), weight.double())
+    if cos is None:
+        return n
+    out = torch.empty_like(n)
+    out[0::2] = n[0::2] * cos - n[1::2] * sin
+    out[1::2] = n[1::2] * cos + n[0::2] * sin
+    return out
+
+
+def _reference_qk(qkv, positions, q_weight, k_weight, cache, heads_q, heads_kv, dim):
+    q = torch.empty(qkv.shape[0], heads_q * dim, dtype=torch.double)
+    k = torch.empty(qkv.shape[0], heads_kv * dim, dtype=torch.double)
+    for t in range(qkv.shape[0]):
+        cos = sin = None
+        if cache is not None:
+            cos, sin = cache[positions[t], :dim // 2].double(), cache[positions[t], dim // 2:].double()
+        for h in range(heads_q):
+            q[t, h * dim:(h + 1) * dim] = _norm_rope_row(qkv[t, h * dim:(h + 1) * dim], q_weight, cos, sin)
+        for h in range(heads_kv):
+            row = qkv[t, (heads_q + h) * dim:(heads_q + h + 1) * dim]
+            k[t, h * dim:(h + 1) * dim] = _norm_rope_row(row, k_weight, cos, sin)
+    return q, k
+
+
 def test_layer_pattern():
     config = ErgoConfig(num_hidden_layers=64, num_experts=256, num_dense_blocks=1)
     local = [config.is_local_layer(i) for i in range(64)]
@@ -65,6 +91,24 @@ def test_qk_norm_rope_keeps_the_input_dtype():
     assert q.dtype == k.dtype == torch.bfloat16
 
 
+@pytest.mark.parametrize("with_cache", [True, False])
+def test_qk_norm_rope_rounds_once_to_bf16(with_cache):
+    g = torch.Generator().manual_seed(3)
+    heads_q, heads_kv, dim, tokens = 8, 2, 64, 16
+    qkv = torch.randn(tokens, (heads_q + 2 * heads_kv) * dim, generator=g).bfloat16()
+    positions = torch.arange(tokens)
+    q_weight, k_weight = torch.rand(dim, generator=g) + 0.5, torch.rand(dim, generator=g) + 0.5
+    angles = torch.rand(tokens, dim // 2, generator=g) * 3
+    cache = torch.cat((angles.cos(), angles.sin()), dim=-1) if with_cache else None
+
+    q, k = ergo.qk_norm_rope(qkv, positions, q_weight, k_weight, EPS, cache, heads_q, heads_kv)
+
+    ref_q, ref_k = _reference_qk(qkv, positions, q_weight, k_weight, cache, heads_q, heads_kv, dim)
+    for out, ref in ((q, ref_q), (k, ref_k)):
+        assert out.dtype == torch.bfloat16
+        assert (out != ref.bfloat16()).float().mean() < 0.01
+
+
 def test_qk_norm_without_a_cache_only_normalizes():
     g = torch.Generator().manual_seed(2)
     heads_q, heads_kv, dim, tokens = 4, 2, 16, 3
@@ -108,9 +152,9 @@ def test_attention_forward_splits_qkv_and_applies_norm_rope(local):
 
     ergo.ergo_attention_forward(layer, positions, torch.zeros(tokens, 8))
 
-    q, k = ergo.qk_norm_rope(qkv, positions, q_weight, k_weight, EPS, cache if local else None, heads_q, heads_kv)
-    torch.testing.assert_close(seen["q"], q)
-    torch.testing.assert_close(seen["k"], k)
+    q, k = _reference_qk(qkv, positions, q_weight, k_weight, cache if local else None, heads_q, heads_kv, dim)
+    torch.testing.assert_close(seen["q"].double(), q, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(seen["k"].double(), k, rtol=1e-5, atol=1e-5)
     assert torch.equal(seen["v"], qkv[:, (heads_q + heads_kv) * dim:])
 
 
@@ -245,10 +289,12 @@ def test_moe_forward_selects_the_implementation(monkeypatch, impl):
 
     def fused(x, ids, weights, up, down, up_scale, down_scale, norm_scale, lo, hi, eps, **kwargs):
         calls["fused"] = dict(lo=lo, hi=hi, up=up, **kwargs)
+        calls["ids"] = ids
         return torch.zeros_like(x)
 
-    def dense(x, *args, **kwargs):
+    def dense(x, ids, *args, **kwargs):
         calls["dense"] = True
+        calls["ids"] = ids
         return torch.zeros_like(x)
 
     monkeypatch.setattr(ergo, "ergo_expert_views", lambda layer: views)
@@ -257,6 +303,10 @@ def test_moe_forward_selects_the_implementation(monkeypatch, impl):
     monkeypatch.setattr(ergo, "get_config",
                         lambda: types.SimpleNamespace(moe_chunk=[32, 512], moe_token_boundary=[64, 10**6]))
     views = (("u0", "u1"), ("d0", "d1"), ("us0", "us1"), ("ds0", "ds1"), torch.ones(2, 8))
+    hidden, experts = 16, 8
+    gate_weight = torch.randn(experts, hidden, generator=torch.Generator().manual_seed(4)).bfloat16()
+    x = torch.randn(40, hidden, generator=torch.Generator().manual_seed(5))
+    router_bias = torch.randn(experts, generator=torch.Generator().manual_seed(6))
     routed = types.SimpleNamespace(moe_config=types.SimpleNamespace(
         ep_rank=1, qat_activation_key=None, moe_parallel_config=types.SimpleNamespace(ep_size=1)),
                                    local_num_experts=2,
@@ -272,13 +322,15 @@ def test_moe_forward_selects_the_implementation(monkeypatch, impl):
                                 experts_max=3,
                                 eps=1e-6,
                                 routed_scaling_factor=1.0,
-                                router_bias=torch.zeros(8),
-                                gate=types.SimpleNamespace(weight=torch.randn(8, 8).bfloat16()),
+                                router_bias=router_bias,
+                                gate=types.SimpleNamespace(weight=gate_weight),
                                 experts=types.SimpleNamespace(routed_experts=routed),
                                 _shared_expert=lambda x: x)
-    out, shared = ergo.HpuErgoMoE.forward(moe, torch.randn(40, 8))
-    assert out.shape == shared.shape == (40, 8)
+    out, shared = ergo.HpuErgoMoE.forward(moe, x)
+    assert out.shape == shared.shape == x.shape
+    scores = (x @ gate_weight.float().t()).sigmoid()
+    assert torch.equal(calls["ids"], (scores + router_bias).topk(2, dim=-1)[1])
     if impl == "dense":
-        assert calls == {"dense": True}
+        assert calls["dense"] is True
     else:
         assert calls["fused"] == dict(lo=2, hi=3, up=("u0", "u1"), chunk_size=512, total_experts=8, mxfp8_input=False)
