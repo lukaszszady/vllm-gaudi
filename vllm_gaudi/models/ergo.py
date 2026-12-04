@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Ergo on HPU: the upstream Ergo model with its Triton ops and routed experts replaced by PyTorch versions.
+"""Ergo on HPU: the upstream Ergo model with its CUDA/Triton ops and routed experts replaced by PyTorch versions.
 
-Importing this module swaps three names in ``vllm.models.ergo.nvidia`` (``qk_norm_rope``, ``residual_norm`` and
-``ErgoMoE``); the architecture is registered by ``vllm_gaudi.models.register_model``.
+Importing this module swaps three names in ``vllm.models.ergo.nvidia`` (``ErgoAttention.forward``, ``residual_norm``
+and ``ErgoMoE``); the architecture is registered by ``vllm_gaudi.models.register_model``.
 """
 
 import torch
@@ -22,19 +22,22 @@ def _rms_scale(x: torch.Tensor, eps: float) -> torch.Tensor:
 
 
 def qk_norm_rope(qkv, positions, q_weight, k_weight, eps, cos_sin_cache, num_q_heads, num_kv_heads):
-    """Per-head q/k RMSNorm (rounded to the qkv dtype), then interleaved-pair RoPE in fp32."""
+    """Per-head q/k RMSNorm (rounded to the qkv dtype), then interleaved-pair RoPE in fp32 (none without a cache)."""
     head_dim = q_weight.shape[0]
     dtype = qkv.dtype
     q_end = num_q_heads * head_dim
     q = qkv[:, :q_end].reshape(-1, num_q_heads, head_dim)
     k = qkv[:, q_end:q_end + num_kv_heads * head_dim].reshape(-1, num_kv_heads, head_dim)
-    cos_sin = cos_sin_cache[positions[:qkv.shape[0]]]
-    cos = cos_sin[:, :head_dim // 2].float().unsqueeze(1)
-    sin = cos_sin[:, head_dim // 2:].float().unsqueeze(1)
+    if cos_sin_cache is not None:
+        cos_sin = cos_sin_cache[positions[:qkv.shape[0]]]
+        cos = cos_sin[:, :head_dim // 2].float().unsqueeze(1)
+        sin = cos_sin[:, head_dim // 2:].float().unsqueeze(1)
 
     def norm_rope(x, weight):
         a = x.float()
         n = (a * _rms_scale(a, eps) * weight).to(dtype).float()
+        if cos_sin_cache is None:
+            return n.to(dtype).reshape(qkv.shape[0], -1)
         n0, n1 = n[..., 0::2], n[..., 1::2]
         rotated = torch.stack((n0 * cos - n1 * sin, n1 * cos + n0 * sin), dim=-1)
         return rotated.flatten(-2).to(dtype).reshape(qkv.shape[0], -1)
@@ -65,6 +68,16 @@ def residual_norm(branch,
     return new_residual, next_input
 
 
+def ergo_attention_forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    qkv, _ = self.wqkv(x)
+    rope = self.rotary_emb
+    q, k = qk_norm_rope(qkv, positions, self.q_norm.weight, self.k_norm.weight, self.eps,
+                        None if rope is None else rope.cos_sin_cache, self.wqkv.num_heads, self.wqkv.num_kv_heads)
+    v = qkv[:, self.q_size + self.kv_size:]
+    output, _ = self.wo(self.attn(q, k, v))
+    return output
+
+
 class HpuErgoMoE(ergo_moe.ErgoMoE):
     """Routing and routed experts in PyTorch; the shared expert and the weight layout are the upstream ones."""
 
@@ -78,6 +91,8 @@ class HpuErgoMoE(ergo_moe.ErgoMoE):
         # the all-reduce below runs in the TP group, which spans the whole EP group only without data parallelism
         assert moe_parallel_config.dp_size == 1, "Ergo on HPU does not support data parallelism"
         assert not self.is_sequence_parallel, "Ergo on HPU does not support sequence-parallel MoE"
+        if self.tp_experts:
+            raise NotImplementedError("Ergo on HPU needs expert parallelism when the tensor-parallel size is above 1")
         self.experts_min, self.experts_max = self._local_expert_range()
         self.moe_impl = gaudi_envs.VLLM_ERGO_MOE_IMPL
         assert self.moe_impl in ("fused", "dense"), f"VLLM_ERGO_MOE_IMPL must be fused or dense, got {self.moe_impl!r}"
@@ -96,7 +111,7 @@ class HpuErgoMoE(ergo_moe.ErgoMoE):
     def forward(self, x: torch.Tensor):
         shared = self._shared_expert(x)
         routed_experts = self.experts.routed_experts
-        logits = x.float() @ self.gate_kernel.float().t()
+        logits = x.float() @ self.gate.weight.float().t()
         topk_weights, topk_ids = ergo_route(logits, self.router_bias, self.top_k, self.routed_scaling_factor)
         emulate_mxfp8 = routed_experts.moe_config.qat_activation_key is not None
         if self.moe_impl == "fused":
@@ -134,7 +149,7 @@ class HpuErgoMoE(ergo_moe.ErgoMoE):
         return routed, shared
 
 
-ergo_attention.qk_norm_rope = qk_norm_rope
+ergo_attention.ErgoAttention.forward = ergo_attention_forward
 ergo_model.residual_norm = residual_norm
 ergo_model.ErgoMoE = HpuErgoMoE
 
