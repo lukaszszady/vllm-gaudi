@@ -122,9 +122,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HPU_MOE_STACKED_WEIGHTS":
     lambda: os.environ.get("VLLM_HPU_MOE_STACKED_WEIGHTS", "0").lower() in ("1", "true"),
 
-    # Send total_experts to mixture_of_experts. Only the graph compiler's
-    # first-unused-chunk (null-tail) heuristic reads it to drop empty expert
-    # slots; the op output does not depend on it. Off by default.
+    # Pass total_experts to the MoE op (compiler scheduling hint). Off by default.
     "VLLM_HPU_MOE_TOTAL_EXPERTS":
     lambda: os.environ.get("VLLM_HPU_MOE_TOTAL_EXPERTS", "0").lower() in ("1", "true"),
 

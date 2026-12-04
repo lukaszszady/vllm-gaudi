@@ -704,8 +704,6 @@ class VllmMixtureOfExpertsOpBase(torch.nn.Module):
                 "total_experts": self.global_num_experts,
             }
         elif envs.VLLM_HPU_MOE_TOTAL_EXPERTS:
-            # No chunk tuning in this run, but tell the compiler the slot
-            # count so it can drop the expected empty ones.
             kwargs = {"total_experts": self.global_num_experts}
         else:
             kwargs = {}
