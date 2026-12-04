@@ -65,6 +65,55 @@ def test_qk_norm_rope_keeps_the_input_dtype():
     assert q.dtype == k.dtype == torch.bfloat16
 
 
+def test_qk_norm_without_a_cache_only_normalizes():
+    g = torch.Generator().manual_seed(2)
+    heads_q, heads_kv, dim, tokens = 4, 2, 16, 3
+    qkv = torch.randn(tokens, (heads_q + 2 * heads_kv) * dim, generator=g)
+    q_weight, k_weight = torch.rand(dim, generator=g) + 0.5, torch.rand(dim, generator=g) + 0.5
+
+    q, k = ergo.qk_norm_rope(qkv, None, q_weight, k_weight, EPS, None, heads_q, heads_kv)
+
+    for t in range(tokens):
+        for h in range(heads_q):
+            row = qkv[t, h * dim:(h + 1) * dim]
+            torch.testing.assert_close(q[t, h * dim:(h + 1) * dim], _rms_norm(row, q_weight), rtol=1e-5, atol=1e-5)
+        for h in range(heads_kv):
+            row = qkv[t, (heads_q + h) * dim:(heads_q + h + 1) * dim]
+            torch.testing.assert_close(k[t, h * dim:(h + 1) * dim], _rms_norm(row, k_weight), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_attention_forward_splits_qkv_and_applies_norm_rope(local):
+    heads_q, heads_kv, dim, tokens = 4, 2, 16, 5
+    qkv = torch.randn(tokens, (heads_q + 2 * heads_kv) * dim)
+    positions = torch.arange(tokens)
+    cache = torch.randn(8, dim)
+    q_weight, k_weight = torch.rand(dim) + 0.5, torch.rand(dim) + 0.5
+    seen = {}
+
+    def attn(q, k, v):
+        seen.update(q=q, k=k, v=v)
+        return torch.zeros(1)
+
+    layer = types.SimpleNamespace(wqkv=lambda x: (qkv, None),
+                                  wo=lambda x: (x, None),
+                                  attn=attn,
+                                  rotary_emb=types.SimpleNamespace(cos_sin_cache=cache) if local else None,
+                                  q_norm=types.SimpleNamespace(weight=q_weight),
+                                  k_norm=types.SimpleNamespace(weight=k_weight),
+                                  eps=EPS,
+                                  q_size=heads_q * dim,
+                                  kv_size=heads_kv * dim)
+    layer.wqkv.num_heads, layer.wqkv.num_kv_heads = heads_q, heads_kv
+
+    ergo.ergo_attention_forward(layer, positions, torch.zeros(tokens, 8))
+
+    q, k = ergo.qk_norm_rope(qkv, positions, q_weight, k_weight, EPS, cache if local else None, heads_q, heads_kv)
+    torch.testing.assert_close(seen["q"], q)
+    torch.testing.assert_close(seen["k"], k)
+    assert torch.equal(seen["v"], qkv[:, (heads_q + heads_kv) * dim:])
+
+
 @pytest.mark.parametrize("with_shared", [False, True])
 def test_residual_norm_matches_a_per_row_loop(with_shared):
     g = torch.Generator().manual_seed(1)
@@ -99,7 +148,7 @@ def test_residual_norm_dtypes():
 
 def test_upstream_names_are_replaced():
     from vllm.models.ergo.nvidia import attention, model
-    assert attention.qk_norm_rope is ergo.qk_norm_rope
+    assert attention.ErgoAttention.forward is ergo.ergo_attention_forward
     assert model.residual_norm is ergo.residual_norm
     assert model.ErgoMoE is ergo.HpuErgoMoE
 
@@ -175,6 +224,21 @@ def test_moe_local_expert_range_comes_from_the_map():
         range_for([-1, -1])
 
 
+def test_moe_rejects_tensor_parallel_experts_without_expert_parallelism(monkeypatch):
+
+    def fake_init(self, *args, **kwargs):
+        self.is_sequence_parallel = False
+        self.tp_experts = True
+        parallel = types.SimpleNamespace(dp_size=1)
+        self.experts = types.SimpleNamespace(routed_experts=types.SimpleNamespace(moe_config=types.SimpleNamespace(
+            moe_parallel_config=parallel)))
+
+    monkeypatch.setattr(ergo.ergo_moe.ErgoMoE, "__init__", fake_init)
+    moe = ergo.HpuErgoMoE.__new__(ergo.HpuErgoMoE)
+    with pytest.raises(NotImplementedError, match="expert parallelism"):
+        ergo.HpuErgoMoE.__init__(moe)
+
+
 @pytest.mark.parametrize("impl", ["fused", "dense"])
 def test_moe_forward_selects_the_implementation(monkeypatch, impl):
     calls = {}
@@ -209,7 +273,7 @@ def test_moe_forward_selects_the_implementation(monkeypatch, impl):
                                 eps=1e-6,
                                 routed_scaling_factor=1.0,
                                 router_bias=torch.zeros(8),
-                                gate_kernel=torch.randn(8, 8),
+                                gate=types.SimpleNamespace(weight=torch.randn(8, 8).bfloat16()),
                                 experts=types.SimpleNamespace(routed_experts=routed),
                                 _shared_expert=lambda x: x)
     out, shared = ergo.HpuErgoMoE.forward(moe, torch.randn(40, 8))
