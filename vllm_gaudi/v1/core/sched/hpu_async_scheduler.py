@@ -11,6 +11,11 @@ from vllm_gaudi.v1.core.sched.hpu_scheduler import HPUScheduler
 
 class HPUAsyncScheduler(HPUScheduler, AsyncScheduler):
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # VLLM_WHOLE_PROMPT_PREFILL: waiting requests already deferred once.
+        self._wpp_waiting_defs: set[str] = set()
+
     def schedule(self, throttle_prefills: bool = False):
         """HPU override: fix stale cached-token accounting after preemption.
 
@@ -35,6 +40,11 @@ class HPUAsyncScheduler(HPUScheduler, AsyncScheduler):
                 ``schedule(self._should_throttle_prefills())`` positionally.
         """
         self._step_prefill_req_ids: set[str] = set()
+        # Drop the deferral marks of requests that left the waiting queues.
+        _in_waiting = {r.request_id for r in self.waiting}
+        _in_waiting.update(r.request_id for r in self.kv_holding_waiting)
+        _in_waiting.update(r.request_id for r in self.async_kv_waiting)
+        self._wpp_waiting_defs &= _in_waiting
         output = super().schedule(throttle_prefills)
         for request in self.running:
             # vLLM Request no longer exposes num_cached_tokens on newer
@@ -57,19 +67,10 @@ class HPUAsyncScheduler(HPUScheduler, AsyncScheduler):
             return 0
 
     def _reserve_prefill_lookahead(self, request: Request, num_computed_tokens: int, num_new_tokens: int) -> int:
-        """HPU override: with ``VLLM_HPU_MIN_PREFILL_CHUNK`` set, defer a waiting
-        request whose first chunk would be smaller than
-        min(threshold, remaining tokens) while another prefill is in the step;
-        with ``VLLM_WHOLE_PROMPT_PREFILL`` set, defer any request whose remaining
-        prompt fits into a fresh step but not into this one.
+        """HPU override of the prefill-lookahead hook.
 
-        The HPU runner executes each prefill of a hybrid model as a separate
-        pass, so a small head chunk in the leftover budget costs a full extra
-        pass. Returning 0 makes the base scheduler requeue the request for the
-        next step. The min-chunk rule defers only waiting requests and only
-        while another prefill is in the step; the whole-prompt rule defers any
-        request, but its remaining prompt always fits the next step, so it
-        cannot starve.
+        With VLLM_WHOLE_PROMPT_PREFILL a waiting request is deferred once so
+        its remaining prompt is prefilled whole in an empty step.
         """
         num_new_tokens = super()._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
         if num_new_tokens == 0:
@@ -82,15 +83,31 @@ class HPUAsyncScheduler(HPUScheduler, AsyncScheduler):
                 return 0
             if remaining > 1:
                 self._step_prefill_req_ids.add(request.request_id)
-        # VLLM_WHOLE_PROMPT_PREFILL: a request whose remaining prompt would not be prefilled whole in
-        # this step is deferred so the rest goes into one pass of a fresh step (a small head chunk
-        # plus a second prefill pass is more expensive on HPU). Applies only to the split shape
-        # (num_new_tokens < remaining); a prompt that fits whole is scheduled normally.
-        if gaudi_envs.VLLM_WHOLE_PROMPT_PREFILL:
-            remaining = request.num_tokens - num_computed_tokens
-            if num_new_tokens < remaining <= self.max_num_scheduled_tokens - self.max_num_running_reqs:
-                return 0
+        if gaudi_envs.VLLM_WHOLE_PROMPT_PREFILL and request.status == RequestStatus.WAITING and self._wpp_should_defer(
+                request, num_computed_tokens, num_new_tokens):
+            return 0
         return num_new_tokens
+
+    def _wpp_should_defer(self, request: Request, num_computed_tokens: int, num_new_tokens: int) -> bool:
+        """Defer a waiting request once when its remaining prompt fits an
+        empty step but not the budget of this step."""
+        if request.request_id in self._wpp_waiting_defs:
+            # Deferred once: progress now.
+            return False
+        if num_computed_tokens > 1:
+            # A continuation of a chunked prefill is never deferred.
+            return False
+        remaining = request.num_tokens - num_computed_tokens
+        threshold = self.scheduler_config.long_prefill_token_threshold
+        if 0 < threshold < remaining:
+            # The threshold, not the step budget, splits the prompt; deferring
+            # only repeats the split on the next step.
+            return False
+        if (num_new_tokens < remaining
+                and remaining <= self.max_num_scheduled_tokens - len(self.running) * (1 + self.num_spec_tokens)):
+            self._wpp_waiting_defs.add(request.request_id)
+            return True
+        return False
 
     def _update_requests_with_invalid_blocks(
         self,

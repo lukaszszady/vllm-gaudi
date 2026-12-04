@@ -167,8 +167,8 @@ def test_long_prompt_continuation_not_broken(whole_prompt):
 
 
 def test_split_shape_prompt_fitting_fresh_step_scheduled(whole_prompt):
-    """A split chunk that still fits the whole prompt into a fresh step is the deferral shape;
-    the request must not be deferred (fresh budget 1024 - 8 = 1016 >= remaining 324)."""
+    """A new prompt that fits whole into the step (num_new_tokens == remaining)
+    is scheduled in place even with the gate on; only a split is deferred."""
     for env in ("1", None):
         whole_prompt(env)
         sched = _scheduler(HPUAsyncScheduler)

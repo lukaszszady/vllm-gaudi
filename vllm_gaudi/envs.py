@@ -159,8 +159,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HPU_MIN_PREFILL_CHUNK":
     lambda: os.environ.get("VLLM_HPU_MIN_PREFILL_CHUNK", ""),
 
-    # Async scheduler: a prompt (or the rest of one) that would fit into a fresh step is not split, it waits
-    # for the next step (timeout risk if the budget is nearly full of other work)
+    # Async scheduler: wait for an empty step to prefill a prompt (or the rest of one)
     "VLLM_WHOLE_PROMPT_PREFILL":
     lambda: os.environ.get("VLLM_WHOLE_PROMPT_PREFILL", "0").strip().lower() in ("1", "true"),
 }
