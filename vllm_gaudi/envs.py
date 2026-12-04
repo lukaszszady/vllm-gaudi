@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     VLLM_HPU_MOE_GATHER_RATIO: float = 0.4
     VLLM_HPU_MOE_GATHER_VERIFY: bool = False
     VLLM_HPU_MOE_STACKED_WEIGHTS: bool = False
+    VLLM_HPU_MOE_TOTAL_EXPERTS: bool = False
     VLLM_COMPACT_GDN: bool = False
     HPU_KIMI_SITU_IMPL: str = "exact"
     HPU_KIMI_VIT_DP: bool = False
@@ -120,6 +121,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Stack the per-expert FP8 MoE weights of INC-converted models into one buffer per kind.
     "VLLM_HPU_MOE_STACKED_WEIGHTS":
     lambda: os.environ.get("VLLM_HPU_MOE_STACKED_WEIGHTS", "0").lower() in ("1", "true"),
+
+    # Send total_experts to mixture_of_experts. Only the graph compiler's
+    # first-unused-chunk (null-tail) heuristic reads it to drop empty expert
+    # slots; the op output does not depend on it. Off by default.
+    "VLLM_HPU_MOE_TOTAL_EXPERTS":
+    lambda: os.environ.get("VLLM_HPU_MOE_TOTAL_EXPERTS", "0").lower() in ("1", "true"),
 
     # Use the compact recurrent-state (conv/ssm) layout for gated delta net
     # models. The model runner auto-detects and sets this during init, so read

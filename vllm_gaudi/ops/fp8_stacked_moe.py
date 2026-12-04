@@ -11,6 +11,7 @@ import habana_frameworks.torch as htorch
 
 import torch
 
+from vllm_gaudi import envs
 from vllm_gaudi.extension.logger import logger as init_logger
 
 logger = init_logger()
@@ -36,12 +37,15 @@ class StackedFp8MoE(torch.nn.Module):
         self.experts_min = op.experts_min
         self.experts_max = op.experts_max
         self.scale_input = op.scale_input
+        self.total_experts = getattr(op, "global_num_experts", n)
         self._scales_intermediate = list(op.scale_intermediate)
         self._scales_w12 = [op.w13_list[i].scale_weight for i in range(n)]
         self._scales_w3 = [op.w2_list[i].scale_weight for i in range(n)]
 
     def forward(self, hidden_states, expert_routing_table, router_weights, permuted_weights=True, activation="silu"):
         qinput = self.quant_input(hidden_states)
+        # Tell the compiler the slot count so it can drop the expected empty ones.
+        kwargs = {"total_experts": self.total_experts} if envs.VLLM_HPU_MOE_TOTAL_EXPERTS else {}
         return self._moe(hidden_states=qinput,
                          expert_routing_table=expert_routing_table,
                          router_weights=router_weights,
@@ -54,7 +58,8 @@ class StackedFp8MoE(torch.nn.Module):
                          permuted_weights=False,
                          activation=activation,
                          experts_min=self.experts_min,
-                         experts_max=self.experts_max)
+                         experts_max=self.experts_max,
+                         **kwargs)
 
 
 def _eligible(op) -> bool:

@@ -101,6 +101,8 @@ class HpuPlatform(Platform):
         "VLLM_FULL_WARMUP",
         "VLLM_GRAPH_RESERVED_MEM",
         "VLLM_HPU_BIND_NUMA",
+        "VLLM_HPU_MOE_STACKED_WEIGHTS",
+        "VLLM_HPU_MOE_TOTAL_EXPERTS",
         "VLLM_MOE_CHUNK",
         "VLLM_MOE_TOKEN_BOUNDARY",
         "VLLM_MULTIMODAL_RESOLUTIONS",

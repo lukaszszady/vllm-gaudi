@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 import math
 import habana_frameworks.torch.core as htcore
+from vllm_gaudi import envs
 from vllm_gaudi.extension.runtime import get_config
 from vllm_gaudi.extension.utils import FP8Matmul, get_kv_fetch_extra_args
 from vllm_gaudi.extension.scales import ConvertScaleToHwAligned
@@ -702,6 +703,10 @@ class VllmMixtureOfExpertsOpBase(torch.nn.Module):
                 "chunk_size": chunk_size,
                 "total_experts": self.global_num_experts,
             }
+        elif envs.VLLM_HPU_MOE_TOTAL_EXPERTS:
+            # No chunk tuning in this run, but tell the compiler the slot
+            # count so it can drop the expected empty ones.
+            kwargs = {"total_experts": self.global_num_experts}
         else:
             kwargs = {}
         return kwargs
