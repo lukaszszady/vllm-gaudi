@@ -14,7 +14,7 @@ import habana_frameworks.torch as htorch  # noqa: F401
 from vllm_gaudi import envs
 from vllm_gaudi.v1.worker.hpu_dp_utils import get_hpu_dp_metadata
 
-# Read once at import; off means the pre-collective mark_step workaround below is skipped.
+# VLLM_HPU_COLLECTIVE_MARK_STEP, read once at import.
 _COLLECTIVE_MARK_STEP = envs.VLLM_HPU_COLLECTIVE_MARK_STEP
 
 
