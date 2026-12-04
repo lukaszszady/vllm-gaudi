@@ -22,7 +22,7 @@ def _rms_scale(x: torch.Tensor, eps: float) -> torch.Tensor:
 
 
 def qk_norm_rope(qkv, positions, q_weight, k_weight, eps, cos_sin_cache, num_q_heads, num_kv_heads):
-    """Per-head q/k RMSNorm (rounded to the qkv dtype), then interleaved-pair RoPE in fp32 (none without a cache)."""
+    """Per-head q/k RMSNorm, then interleaved-pair RoPE (none without a cache): fp32, rounded to the qkv dtype once."""
     head_dim = q_weight.shape[0]
     dtype = qkv.dtype
     q_end = num_q_heads * head_dim
@@ -35,7 +35,7 @@ def qk_norm_rope(qkv, positions, q_weight, k_weight, eps, cos_sin_cache, num_q_h
 
     def norm_rope(x, weight):
         a = x.float()
-        n = (a * _rms_scale(a, eps) * weight).to(dtype).float()
+        n = a * _rms_scale(a, eps) * weight
         if cos_sin_cache is None:
             return n.to(dtype).reshape(qkv.shape[0], -1)
         n0, n1 = n[..., 0::2], n[..., 1::2]
