@@ -1599,6 +1599,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                          device="cpu",
                                          pin_memory=self.pin_memory)
         self.positions_np = self.positions_cpu.numpy()
+        # Pinned staging so the three per-step decode H2Ds of positions,
+        # token_ids and slot_mapping unfold into one transfer; the HPU side
+        # is a per-step tensor sliced into the three graph-input views
+        packed_rows = 2 * self.max_num_tokens
+        self._decode_packed_cpu = torch.zeros(packed_rows, dtype=torch.int64, device="cpu", pin_memory=self.pin_memory)
         self.prefill_use_fusedsdpa = get_config().prompt_attn_impl == 'fsdpa_impl'
         ###############################################################
 
@@ -4398,7 +4403,27 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         logits_indices[:num_decodes] = query_start_loc_cpu[1:num_decodes + 1] - 1
 
-        positions_device = async_h2d_copy(positions, device=self.device)
+        rows = padded_batch_size * num_tokens
+        # one H2D for positions/token_ids/slot_mapping; the mrope and async
+        # spec paths replace or reshape them afterwards, so those keep the
+        # per-tensor copies
+        h2d_staged = (positions.dtype == torch.int32 and not self.uses_mrope and not async_spec_shift
+                      and rows <= self.max_num_tokens and not self.use_async_scheduling
+                      and not self.use_async_spec_decode)
+        if h2d_staged:
+            # slot_mapping is int64; the int32 views keep positions/token_ids
+            packed = self._decode_packed_cpu[:rows * 2]
+            packed_int32 = packed.view(torch.int32)
+            packed[:rows].copy_(slot_mapping.reshape(-1))
+            packed_int32[rows * 2:rows * 3].copy_(positions.reshape(-1))
+            packed_int32[rows * 3:rows * 4].copy_(token_ids.reshape(-1))
+            packed_hpu = packed.to(self.device, non_blocking=True)
+            packed_hpu_int32 = packed_hpu.view(torch.int32)
+            slot_mapping_device = packed_hpu[:rows].view(*slot_mapping.shape)
+            positions_device = packed_hpu_int32[rows * 2:rows * 3].view(*positions.shape)
+            token_ids_device = packed_hpu_int32[rows * 3:rows * 4].view(*token_ids.shape)
+        else:
+            positions_device = async_h2d_copy(positions, device=self.device)
         if async_spec_shift:
             # The padded rows of a request are at position 0 (pad_sequence above),
             # so its delta would move them below 0, out of the RoPE table.
@@ -4536,7 +4561,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         block_list_device = async_h2d_copy(block_list, device=self.device)
         block_usage_device = async_h2d_copy(block_usage, device=self.device)
         block_groups_device = async_h2d_copy(block_groups, device=self.device)
-        slot_mapping_device = async_h2d_copy(slot_mapping, device=self.device)
+        if not h2d_staged:
+            slot_mapping_device = async_h2d_copy(slot_mapping, device=self.device)
         if async_spec_shift:
             block_usage_device, block_groups_device = self._shift_paged_attn_buffers(
                 block_usage_device, block_groups_device, async_h2d_copy(block_ends[0], device=self.device), delta_rows,
@@ -4561,7 +4587,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         chunked_block_groups_device = async_h2d_copy(chunked_block_groups,
                                                      device=self.device) if self.model_has_chunked_attention else None
 
-        token_ids_device = async_h2d_copy(token_ids, device=self.device)
+        if not h2d_staged:
+            token_ids_device = async_h2d_copy(token_ids, device=self.device)
         # when DP also enabled, some DP ranks will exeucte dummy run with empty
         # SchedulerOutput, in this case we need skip the prepare_input_ids
         if self.use_async_spec_decode and scheduler_output is not None:
