@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     HPU_KIMI_KDA_INTRA_SUB_CHUNK: str = "0"
     VLLM_HPU_TWO_STAGE_TOPK: bool = True
     VLLM_HPU_MIN_PREFILL_CHUNK: str = ""
+    VLLM_HPU_MOE_EXPERT_STATS: bool = False
 
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
@@ -157,6 +158,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (integer, empty or 0 = off)
     "VLLM_HPU_MIN_PREFILL_CHUNK":
     lambda: os.environ.get("VLLM_HPU_MIN_PREFILL_CHUNK", ""),
+
+    # DIAG: per-MoE-layer expert hit histogram, dumped to /root/results/moe_stats/moe_stats.json.<rank>
+    "VLLM_HPU_MOE_EXPERT_STATS":
+    lambda: os.environ.get("VLLM_HPU_MOE_EXPERT_STATS", "0").strip().lower() in ("1", "true"),
 }
 
 # end-env-vars-definition

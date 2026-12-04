@@ -15,7 +15,7 @@ import vllm_gaudi.extension.ops as hpu_ops
 from vllm_gaudi.extension.ops import (VllmMixtureOfExpertsOpFP8PerChannel, VllmMixtureOfExpertsOpFP8)
 from vllm_gaudi.extension.runtime import get_config
 from vllm_gaudi.ops.hpu_fused_moe import (_normalize_moe_activation, is_plain_softmax_topk, model_has_quant_config,
-                                          select_experts_from_routed)
+                                          record_moe_expert_stats, select_experts_from_routed)
 from vllm_gaudi.v1.worker.hpu_dp_utils import dispatch_hidden_states, dispatch_tensor, get_hpu_dp_metadata
 
 from vllm.model_executor.kernels.linear import _POSSIBLE_FP8_BLOCK_KERNELS, _POSSIBLE_FP8_KERNELS
@@ -385,6 +385,12 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
         expert_map = getattr(layer, "expert_map", None)
         if expert_map is not None:
             topk_ids = expert_map[topk_ids].to(torch.int64)
+
+        # DIAG: count ids in the space the op below receives them in (local slots
+        # after the expert_map remap, or global ids without EP).
+        space = "local" if expert_map is not None else "global"
+        num_experts = layer.local_num_experts if expert_map is not None else layer.global_num_experts
+        record_moe_expert_stats(layer, topk_ids, space, num_experts)
 
         activation = _normalize_moe_activation(layer.activation)
         # Use the custom gathered-expert combine only when it wins: the number of

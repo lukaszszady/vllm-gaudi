@@ -1,6 +1,8 @@
+import atexit
 from collections.abc import Callable
 from enum import Enum
 from functools import partial
+import json
 import os
 from typing import Union
 
@@ -70,6 +72,79 @@ def _normalize_moe_activation(activation):
 # (torch.ops.hpu.mixture_of_experts) only supports silu/gelu, so this
 # activation is computed unfused in PyTorch instead (see _unfused_swigluoai_moe).
 _SWIGLU_OAI_ACTIVATION = "swigluoai_uninterleave"
+
+# --- DIAG: per-MoE-layer expert hit statistics (VLLM_HPU_MOE_EXPERT_STATS, off by default) ---
+# One device counter per MoE layer, accumulated without a host sync per forward;
+# dumped every 200 counted layer calls and at process exit.
+_MOE_EXPERT_STATS_ON = bool(gaudi_envs.VLLM_HPU_MOE_EXPERT_STATS)
+_MOE_EXPERT_STATS_PERIOD = 200
+_MOE_EXPERT_STATS_DIR = os.path.join("/root/results", "moe_stats")
+_moe_expert_stats: dict[int, dict] = {}
+_moe_expert_stats_calls = 0
+
+
+def record_moe_expert_stats(layer, topk_ids: torch.Tensor, id_space: str, num_experts: int) -> None:
+    """Accumulate torch.bincount of the routed expert ids of one MoE layer
+    (DIAG). ``id_space`` is the space of ``topk_ids`` at the call site;
+    out-of-range ids (e.g. other ranks' experts) are not counted."""
+    global _MOE_EXPERT_STATS_ON, _moe_expert_stats_calls
+    if not _MOE_EXPERT_STATS_ON:
+        return
+    if torch.compiler.is_compiling():
+        return
+    try:
+        ids = topk_ids.view(-1)
+        st = _moe_expert_stats.get(id(layer))
+        if st is None:
+            moe_config = getattr(layer, "moe_config", None)
+            st = {
+                "id_space": id_space,
+                "num_experts": num_experts,
+                "ep_rank": int(getattr(moe_config, "ep_rank", -1)),
+                "local_num_experts": int(getattr(layer, "local_num_experts", -1)),
+                "tokens": 0,
+                "counter": torch.zeros(num_experts, dtype=torch.long, device=topk_ids.device),
+            }
+            _moe_expert_stats[id(layer)] = st
+        valid = ids[(ids >= 0) & (ids < num_experts)]
+        if valid.numel() > 0:
+            st["counter"] += torch.bincount(valid, minlength=num_experts)
+        st["tokens"] += int(topk_ids.numel())
+        _moe_expert_stats_calls += 1
+        if _moe_expert_stats_calls % _MOE_EXPERT_STATS_PERIOD == 0:
+            _dump_moe_expert_stats()
+    except Exception:
+        _MOE_EXPERT_STATS_ON = False
+        _moe_expert_stats.clear()
+        logger.warning("MoE expert stats disabled after an error", exc_info=True)
+
+
+def _dump_moe_expert_stats() -> None:
+    """Write /root/results/moe_stats/moe_stats.json.<rank> (DIAG)."""
+    if not _moe_expert_stats or not _MOE_EXPERT_STATS_ON:
+        return
+    try:
+        os.makedirs(_MOE_EXPERT_STATS_DIR, exist_ok=True)
+        rank = -1
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            rank = int(torch.distributed.get_rank())
+        layers = {}
+        for index, st in enumerate(_moe_expert_stats.values()):
+            layers[str(index)] = {
+                "id_space": st["id_space"],
+                "num_experts": st["num_experts"],
+                "ep_rank": st["ep_rank"],
+                "local_num_experts": st["local_num_experts"],
+                "tokens": st["tokens"],
+                "counts": [int(v) for v in st["counter"].to("cpu").tolist()],
+            }
+        with open(os.path.join(_MOE_EXPERT_STATS_DIR, f"moe_stats.json.{rank}"), "w") as fh:
+            json.dump({"rank": rank, "pid": os.getpid(), "layers": layers}, fh)
+    except Exception:
+        logger.warning("MoE expert stats dump failed", exc_info=True)
+
+
+atexit.register(_dump_moe_expert_stats)
 
 # The unfused SwiGLU-OAI dense expert pass materializes [E_local, T, 2*I]
 # intermediates. For large prompt buckets (T up to the max batched-token bucket)

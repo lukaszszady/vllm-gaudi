@@ -57,6 +57,7 @@ from vllm_gaudi.extension.runtime import get_config
 from vllm_gaudi.ops.hpu_fused_moe import (
     _normalize_moe_activation,
     is_plain_softmax_topk,
+    record_moe_expert_stats,
     select_experts_from_routed,
 )
 from vllm_gaudi.v1.worker.hpu_dp_utils import dispatch_tensor
@@ -575,6 +576,9 @@ class HPUCompressedTensorsW8A8Fp8MoEMethod(CompressedTensorsW8A8Fp8MoEMethod):
 
         topk_ids = topk_ids.view(*x.shape[:-1], -1)
         topk_weights = topk_weights.view(*x.shape[:-1], -1)
+
+        # DIAG: global-id space (no expert_map remap on this path).
+        record_moe_expert_stats(layer, topk_ids, "global", layer.global_num_experts)
 
         activation = _normalize_moe_activation(layer.activation)
         output = layer.moe_op(
