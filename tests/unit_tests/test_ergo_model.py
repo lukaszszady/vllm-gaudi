@@ -223,16 +223,19 @@ def test_load_weights_derives_the_residual_coefficients():
 
     class Fake(ergo.HpuErgoForCausalLM):
 
-        def __init__(self):
+        def __init__(self, size):
             torch.nn.Module.__init__(self)
-            self.layer = ergo.ergo_norm.ErgoResidual(4)
+            self.layer = ergo.ergo_norm.ErgoResidual(size)
 
-    model = Fake()
-    scale = torch.tensor([-2.0, 0.0, 0.5, 3.0])
+    scale = torch.tensor([-2.0, 0.0, 0.5, 1.0, 3.0, 5.0, 8.0, 12.0])
+    model = Fake(scale.numel())
     model.load_weights(iter([("layer.scale", scale)]))
-    sigmoid = torch.sigmoid(scale)
-    torch.testing.assert_close(model.layer.branch_coefficient, sigmoid)
-    torch.testing.assert_close(model.layer.residual_coefficient, torch.sqrt(1 - sigmoid * sigmoid))
+    sigmoid = torch.sigmoid(scale.double())
+    torch.testing.assert_close(model.layer.branch_coefficient, sigmoid.float(), rtol=1e-6, atol=0)
+    torch.testing.assert_close(model.layer.residual_coefficient,
+                               torch.sqrt(1 - sigmoid * sigmoid).float(),
+                               rtol=1e-6,
+                               atol=0)
 
 
 def test_config_gets_the_sliding_window_fields():
