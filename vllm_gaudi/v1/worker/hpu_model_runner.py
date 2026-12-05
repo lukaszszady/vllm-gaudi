@@ -1599,6 +1599,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                          device="cpu",
                                          pin_memory=self.pin_memory)
         self.positions_np = self.positions_cpu.numpy()
+        # Pinned staging for the packed decode H2D; two slots so a refill cannot
+        # race the in-flight transfer of the previous step
+        self._decode_packed_cpu = [
+            torch.zeros(2 * self.max_num_tokens, dtype=torch.int64, device="cpu", pin_memory=self.pin_memory)
+            for _ in range(2)
+        ]
+        self._decode_packed_idx = 0
         self.prefill_use_fusedsdpa = get_config().prompt_attn_impl == 'fsdpa_impl'
         ###############################################################
 
@@ -4398,7 +4405,29 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         logits_indices[:num_decodes] = query_start_loc_cpu[1:num_decodes + 1] - 1
 
-        positions_device = async_h2d_copy(positions, device=self.device)
+        rows = padded_batch_size * num_tokens
+        # async: token_ids is rewritten on device; two slots need max_concurrent_batches <= 2
+        h2d_staged = (positions.dtype == torch.int32 and not self.uses_mrope and rows <= self.max_num_tokens
+                      and not self.use_async_spec_decode
+                      and (not self.use_async_scheduling or self.vllm_config.max_concurrent_batches <= 2))
+        sync_packed = h2d_staged and not self.use_async_scheduling
+        if h2d_staged:
+            # int32 words: slots [0,rows), positions [rows,2rows), token_ids [2rows,3rows) sync only
+            worker = self._decode_packed_cpu[self._decode_packed_idx].view(torch.int32)
+            # a dtype view would lower to a reinterpret_cast node the graph rejects;
+            # slots (incl. the pad row) stay within int32, so the cast back is exact
+            worker[:rows].copy_(slot_mapping.reshape(-1).to(torch.int32))
+            worker[rows:rows * 2].copy_(positions.reshape(-1))
+            if sync_packed:
+                worker[rows * 2:rows * 3].copy_(token_ids.reshape(-1))
+            self._decode_packed_idx ^= 1
+            d = worker[:rows * (3 if sync_packed else 2)].to(self.device, non_blocking=True)
+            slot_mapping_device = d[:rows].to(torch.int64).view(*slot_mapping.shape)
+            positions_device = d[rows:rows * 2].view(*positions.shape)
+            if sync_packed:
+                token_ids_device = d[rows * 2:rows * 3].view(*token_ids.shape)
+        else:
+            positions_device = async_h2d_copy(positions, device=self.device)
         if async_spec_shift:
             # The padded rows of a request are at position 0 (pad_sequence above),
             # so its delta would move them below 0, out of the RoPE table.
@@ -4536,7 +4565,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         block_list_device = async_h2d_copy(block_list, device=self.device)
         block_usage_device = async_h2d_copy(block_usage, device=self.device)
         block_groups_device = async_h2d_copy(block_groups, device=self.device)
-        slot_mapping_device = async_h2d_copy(slot_mapping, device=self.device)
+        if not h2d_staged:
+            slot_mapping_device = async_h2d_copy(slot_mapping, device=self.device)
         if async_spec_shift:
             block_usage_device, block_groups_device = self._shift_paged_attn_buffers(
                 block_usage_device, block_groups_device, async_h2d_copy(block_ends[0], device=self.device), delta_rows,
@@ -4561,7 +4591,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         chunked_block_groups_device = async_h2d_copy(chunked_block_groups,
                                                      device=self.device) if self.model_has_chunked_attention else None
 
-        token_ids_device = async_h2d_copy(token_ids, device=self.device)
+        if not sync_packed:
+            token_ids_device = async_h2d_copy(token_ids, device=self.device)
         # when DP also enabled, some DP ranks will exeucte dummy run with empty
         # SchedulerOutput, in this case we need skip the prepare_input_ids
         if self.use_async_spec_decode and scheduler_output is not None:
