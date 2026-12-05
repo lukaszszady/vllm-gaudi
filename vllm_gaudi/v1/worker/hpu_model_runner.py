@@ -1599,11 +1599,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                          device="cpu",
                                          pin_memory=self.pin_memory)
         self.positions_np = self.positions_cpu.numpy()
-        # Pinned staging so the three per-step decode H2Ds of positions,
-        # token_ids and slot_mapping unfold into one transfer; the HPU side
-        # is a per-step tensor sliced into the three graph-input views
+        # Pinned staging for the packed decode H2D; two slots so a refill cannot
+        # race the in-flight transfer of the previous step
         packed_rows = 2 * self.max_num_tokens
-        self._decode_packed_cpu = torch.zeros(packed_rows, dtype=torch.int64, device="cpu", pin_memory=self.pin_memory)
+        self._decode_packed_cpu = [
+            torch.zeros(packed_rows, dtype=torch.int64, device="cpu", pin_memory=self.pin_memory) for _ in range(2)
+        ]
+        self._decode_packed_idx = 0
         self.prefill_use_fusedsdpa = get_config().prompt_attn_impl == 'fsdpa_impl'
         ###############################################################
 
@@ -4404,19 +4406,19 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         logits_indices[:num_decodes] = query_start_loc_cpu[1:num_decodes + 1] - 1
 
         rows = padded_batch_size * num_tokens
-        # one H2D for positions/token_ids/slot_mapping; the mrope and async
-        # spec paths replace or reshape them afterwards, so those keep the
-        # per-tensor copies
+        # one packed decode H2D for slot_mapping/positions/token_ids
         h2d_staged = (positions.dtype == torch.int32 and not self.uses_mrope and not async_spec_shift
                       and rows <= self.max_num_tokens and not self.use_async_scheduling
                       and not self.use_async_spec_decode)
         if h2d_staged:
-            # slot_mapping is int64; the int32 views keep positions/token_ids
-            packed = self._decode_packed_cpu[:rows * 2]
+            # one transfer: slots padded to int64 then viewed as int32 halves;
+            # read back in the same slot/positions/token order
+            packed = self._decode_packed_cpu[self._decode_packed_idx][:rows * 2]
             packed_int32 = packed.view(torch.int32)
             packed[:rows].copy_(slot_mapping.reshape(-1))
             packed_int32[rows * 2:rows * 3].copy_(positions.reshape(-1))
             packed_int32[rows * 3:rows * 4].copy_(token_ids.reshape(-1))
+            self._decode_packed_idx ^= 1
             packed_hpu = packed.to(self.device, non_blocking=True)
             packed_hpu_int32 = packed_hpu.view(torch.int32)
             slot_mapping_device = packed_hpu[:rows].view(*slot_mapping.shape)
