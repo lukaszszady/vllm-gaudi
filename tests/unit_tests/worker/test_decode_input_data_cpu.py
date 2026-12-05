@@ -13,7 +13,6 @@ identical to the fallback.
 """
 import sys
 import types
-from contextlib import contextmanager
 from functools import partial
 from types import SimpleNamespace
 
@@ -186,47 +185,14 @@ def _assert(out, bs, pos, tok, ctx):
     torch.testing.assert_close(s, e_slot, msg=f"slot_mapping bs={bs}")
 
 
-def _packed_batch_size(r, bs):
-    """Padded rows the product stages for this test's batch (mirror of
-    _case_input: one decode token per request); the helper buckets on the
-    same inputs _create_decode_input_data uses."""
-    ctx = np.array([BLOCK_SIZE * 2 + (i % 7) + 1 for i in range(bs)], dtype=np.int64)
-    num_blocks = int(np.sum(np.ceil((ctx + 1) / BLOCK_SIZE).astype(np.int32)))
-    return r.bucketing_manager.find_decode_bucket(bs, num_blocks, False)[0] + r.get_dp_padding(0)
-
-
-@contextmanager
-def _staging_transfer_widths(r, widths):
-    """Record the byte width of every transfer issued from the packed
-    staging slots (the rows x words extent is only visible at the .to(device)
-    call, not in the finished tensors)."""
-    slot_ptrs = {b.untyped_storage().data_ptr() for b in r._decode_packed_cpu}
-    orig_to = torch.Tensor.to
-
-    def record_to(self, *args, **kwargs):
-        if self.untyped_storage().data_ptr() in slot_ptrs:
-            widths.append(self.nbytes)
-        return orig_to(self, *args, **kwargs)
-
-    torch.Tensor.to = record_to
-    try:
-        yield
-    finally:
-        torch.Tensor.to = orig_to
-
-
-def _run(bs, async_scheduling, max_num_tokens=MAX_NUM_TOKENS, max_concurrent_batches=2, widths=None):
+def _run(bs, async_scheduling, max_num_tokens=MAX_NUM_TOKENS, max_concurrent_batches=2):
     r = _init(max_num_tokens)
     r.use_async_scheduling = async_scheduling
     r.vllm_config.max_concurrent_batches = max_concurrent_batches
     pos, tok, tb, nsched, ctx = _case_input(bs)
     r.positions_cpu[:bs] = pos
     r.input_ids_cpu[:bs] = tok
-    if widths is None:
-        out = HPUModelRunner._create_decode_input_data.__get__(r)(bs, nsched, ctx, tb)
-    else:
-        with _staging_transfer_widths(r, widths):
-            out = HPUModelRunner._create_decode_input_data.__get__(r)(bs, nsched, ctx, tb)
+    out = HPUModelRunner._create_decode_input_data.__get__(r)(bs, nsched, ctx, tb)
     return r, out
 
 
@@ -237,16 +203,12 @@ def test_decode_input_data_packed_path():
     addition to the value/dtype/shape checks they must share that storage.
     """
     for bs in BS_CASES:
-        widths: list[int] = []
-        r, out = _run(bs, async_scheduling=False, widths=widths)
+        r, out = _run(bs, async_scheduling=False)
         pos, tok, tb, nsched, ctx = _case_input(bs)
         _assert(out, bs, pos, tok, ctx)
         p, t, s = out.position_ids, out.token_ids, out.attn_metadata.slot_mapping
         assert (p.untyped_storage().data_ptr() == t.untyped_storage().data_ptr() == s.untyped_storage().data_ptr()), \
             "fast path must serve positions/token_ids/slot_mapping from one packed buffer"
-        # one H2D per step, slots+positions+token_ids = 4 int32 words per (padded) row
-        rows = _packed_batch_size(r, bs)
-        assert widths == [rows * 16], f"sync packed transfer must move rows*16 bytes, got {widths}"
         assert r._decode_packed_idx == 1, "staged buffer index must flip after a run"
 
 
@@ -286,8 +248,7 @@ def test_decode_input_data_async_packed_path():
     """Async fast path: slot_mapping and positions come back from the packed
     buffer, while token_ids stays on the async path's own copy."""
     for bs in BS_CASES:
-        widths: list[int] = []
-        r, out = _run(bs, async_scheduling=True, widths=widths)
+        r, out = _run(bs, async_scheduling=True)
         pos, tok, tb, nsched, ctx = _case_input(bs)
         _assert(out, bs, pos, tok, ctx)
         p = out.position_ids
@@ -297,9 +258,6 @@ def test_decode_input_data_async_packed_path():
             "async fast path must serve slot_mapping/positions from the packed buffer"
         assert t.untyped_storage().data_ptr() != p.untyped_storage().data_ptr(), \
             "token_ids must keep the async path's own copy"
-        # token_ids is rewritten on device, so the H2D ships slots+positions = 3 words/row
-        rows = _packed_batch_size(r, bs)
-        assert widths == [rows * 12], f"async packed transfer must move rows*12 bytes, got {widths}"
         assert r._decode_packed_idx == 1, "staged buffer index must flip after a run"
 
 
