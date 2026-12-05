@@ -3,7 +3,7 @@
 """CPU check of the device tensors HPUModelRunner._create_decode_input_data emits.
 
 Plain decode input prep builds the HPU graph inputs on the host and copies them
-to the device; on a CPU host the lands stay on the same device, so the position
+to the device; on a CPU host the copies land on the same device, so the position
 / token / slot dtypes, shapes and values the attention kernels consume can be
 asserted without a Gaudi card. Both the packed staging fast path and the
 original per-tensor fallback are exercised through the real function. The fast
@@ -138,14 +138,16 @@ def _init(max_num_tokens=MAX_NUM_TOKENS):
 
 
 def _case_input(bs):
-    """Deterministic plain decode: one token per request, 3 blocks in use."""
+    """Deterministic plain decode: one token per request, 3 blocks in use,
+    non-identity block ids (a per-row 10 + i offset), so a slot computed from
+    the positions or from another row's block table is detectable."""
     ctx = [BLOCK_SIZE * 2 + (i % 7) + 1 for i in range(bs)]
     pos = torch.tensor(ctx, dtype=torch.int64)
     tok = (torch.arange(bs, dtype=torch.int32) % 64) + 3
     tb = torch.zeros((bs, 8), dtype=torch.int32)
     for i in range(bs):
         n = (ctx[i] + 1) // BLOCK_SIZE + 1
-        tb[i, :n] = torch.arange(n, dtype=torch.int32)
+        tb[i, :n] = torch.arange(n, dtype=torch.int32) + 10 + i
     nsched = [1] * bs
     ctx_np = np.array(ctx, dtype=np.int64)
     return pos, tok, tb, nsched, ctx_np
@@ -159,7 +161,8 @@ def _expected(bs, pos, tok, ctx):
         c = int(ctx[i])
         blk = c // BLOCK_SIZE
         off = c % BLOCK_SIZE
-        e_s.append(blk * BLOCK_SIZE + off)
+        # physical slot from row i's own (offset) block table, not from the position
+        e_s.append((blk + 10 + i) * BLOCK_SIZE + off)
     return e_pos, e_tok, torch.tensor(e_s, dtype=torch.int64)
 
 
