@@ -4411,27 +4411,20 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                       and rows <= self.max_num_tokens and not self.use_async_spec_decode)
         # async: packing drops token_ids (rewritten on device); 2 slots need max_concurrent_batches<=2
         h2d_staged = h2d_staged and (not self.use_async_scheduling or self.vllm_config.max_concurrent_batches <= 2)
+        sync_packed = h2d_staged and not self.use_async_scheduling
         if h2d_staged:
-            # one transfer: slots padded to int64, then viewed as int32 halves
-            worker = self._decode_packed_cpu[self._decode_packed_idx]
-            packed = worker[:rows * 2]
-            packed_int32 = packed.view(torch.int32)
-            packed[:rows].copy_(slot_mapping.reshape(-1))
-            packed_int32[rows * 2:rows * 3].copy_(positions.reshape(-1))
-            if not self.use_async_scheduling:
-                packed_int32[rows * 3:rows * 4].copy_(token_ids.reshape(-1))
+            # int32 words: slots [0,2rows), positions [2rows,3rows), token_ids [3rows,4rows) sync only
+            worker = self._decode_packed_cpu[self._decode_packed_idx].view(torch.int32)
+            worker[:rows * 2].view(torch.int64).copy_(slot_mapping.reshape(-1))
+            worker[rows * 2:rows * 3].copy_(positions.reshape(-1))
+            if sync_packed:
+                worker[rows * 3:rows * 4].copy_(token_ids.reshape(-1))
             self._decode_packed_idx ^= 1
-            if self.use_async_scheduling:
-                packed_hpu = worker.view(torch.int32)[:rows * 3].to(self.device, non_blocking=True)
-                packed_int32 = packed_hpu.view(torch.int32)
-                slot_mapping_device = packed_int32[:rows * 2].view(torch.int64).view(*slot_mapping.shape)
-            else:
-                packed_hpu = packed.to(self.device, non_blocking=True)
-                packed_int32 = packed_hpu.view(torch.int32)
-                slot_mapping_device = packed_hpu[:rows].view(*slot_mapping.shape)
-            positions_device = packed_int32[rows * 2:rows * 3].view(*positions.shape)
-            if not self.use_async_scheduling:
-                token_ids_device = packed_int32[rows * 3:rows * 4].view(*token_ids.shape)
+            d = worker[:rows * (4 if sync_packed else 3)].to(self.device, non_blocking=True)
+            slot_mapping_device = d[:rows * 2].view(torch.int64).view(*slot_mapping.shape)
+            positions_device = d[rows * 2:rows * 3].view(*positions.shape)
+            if sync_packed:
+                token_ids_device = d[rows * 3:rows * 4].view(*token_ids.shape)
         else:
             positions_device = async_h2d_copy(positions, device=self.device)
         if async_spec_shift:
@@ -4597,7 +4590,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         chunked_block_groups_device = async_h2d_copy(chunked_block_groups,
                                                      device=self.device) if self.model_has_chunked_attention else None
 
-        if not (h2d_staged and not self.use_async_scheduling):
+        if not sync_packed:
             token_ids_device = async_h2d_copy(token_ids, device=self.device)
         # when DP also enabled, some DP ranks will exeucte dummy run with empty
         # SchedulerOutput, in this case we need skip the prepare_input_ids
