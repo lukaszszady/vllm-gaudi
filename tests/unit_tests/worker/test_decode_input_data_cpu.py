@@ -5,10 +5,11 @@
 Plain decode input prep builds the HPU graph inputs on the host and copies them
 to the device; on a CPU host the copies land on the same device, so the position
 / token / slot dtypes, shapes and values the attention kernels consume can be
-asserted without a Gaudi card. Both the packed staging fast path and the
-original per-tensor fallback are exercised through the real function. The fast
-path must stay dtype/shape/value identical to the fallback and must serve the
-three graph inputs from one packed buffer (one H2D on HPU).
+asserted without a Gaudi card. The packed staging fast path (sync: one packed
+buffer for slots/positions/token_ids; async scheduling: a separate packed
+buffer for slots/positions) and the original per-tensor fallback are exercised
+through the real function, and each path must stay dtype/shape/value identical
+to the fallback.
 """
 import sys
 import types
@@ -127,6 +128,12 @@ def _init(max_num_tokens=MAX_NUM_TOKENS):
         torch.zeros(2 * max_num_tokens, dtype=torch.int64),
     ]
     r._decode_packed_idx = 0
+    r._decode_async_packed_cpu = [
+        torch.zeros(4 * max_num_tokens, dtype=torch.int64),
+        torch.zeros(4 * max_num_tokens, dtype=torch.int64),
+    ]
+    r._decode_async_packed_idx = 0
+    r.vllm_config = SimpleNamespace(max_concurrent_batches=2)
     bm = HPUBucketingManager()
     bm.initialize(max_num_seqs=max(64, max_num_tokens),
                   max_num_prefill_seqs=1,
@@ -181,9 +188,10 @@ def _assert(out, bs, pos, tok, ctx):
     torch.testing.assert_close(s, e_slot, msg=f"slot_mapping bs={bs}")
 
 
-def _run(bs, async_scheduling, max_num_tokens=MAX_NUM_TOKENS):
+def _run(bs, async_scheduling, max_num_tokens=MAX_NUM_TOKENS, max_concurrent_batches=2):
     r = _init(max_num_tokens)
     r.use_async_scheduling = async_scheduling
+    r.vllm_config.max_concurrent_batches = max_concurrent_batches
     pos, tok, tb, nsched, ctx = _case_input(bs)
     r.positions_cpu[:bs] = pos
     r.input_ids_cpu[:bs] = tok
@@ -208,32 +216,60 @@ def test_decode_input_data_packed_path():
 
 
 def test_decode_input_data_packed_identical_to_fallback():
-    """Same inputs through both paths: the fast path must be value-identical."""
+    """The same inputs through packed staging (sync and async) and through
+    per-tensor copies: everything must come back value-identical."""
     for bs in BS_CASES:
-        _, out_staged = _run(bs, async_scheduling=False)
-        _, out_plain = _run(bs, async_scheduling=True)
+        _, out_syn = _run(bs, async_scheduling=False)
+        _, out_async = _run(bs, async_scheduling=True)
+        _, out_plain = _run(bs, async_scheduling=True, max_concurrent_batches=3)
         pos, tok, tb, nsched, ctx = _case_input(bs)
         e_pos, e_tok, e_slot = _expected(bs, pos, tok, ctx)
-        for name, a, b, e, dt in (("positions", out_staged.position_ids, out_plain.position_ids, e_pos, torch.int32),
-                                  ("token_ids", out_staged.token_ids, out_plain.token_ids, e_tok,
-                                   torch.int32), ("slot_mapping", out_staged.attn_metadata.slot_mapping,
-                                                  out_plain.attn_metadata.slot_mapping, e_slot, torch.int64)):
-            assert a.dtype == b.dtype == dt and a.shape == b.shape
-            torch.testing.assert_close(a.reshape(-1), b.reshape(-1), msg=f"{name} staged vs fallback bs={bs}")
+        triples = (("positions", out_syn.position_ids, out_async.position_ids, out_plain.position_ids, e_pos,
+                    torch.int32), ("token_ids", out_syn.token_ids, out_async.token_ids, out_plain.token_ids, e_tok,
+                                   torch.int32),
+                   ("slot_mapping", out_syn.attn_metadata.slot_mapping, out_async.attn_metadata.slot_mapping,
+                    out_plain.attn_metadata.slot_mapping, e_slot, torch.int64))
+        for name, a, b, c, e, dt in triples:
+            assert a.dtype == b.dtype == c.dtype == dt and a.shape == b.shape == c.shape
+            # valid rows are the first bs (bucketing pads after num_decodes)
+            torch.testing.assert_close(a.reshape(-1)[:bs], e.reshape(-1), msg=f"{name} staged vs expected bs={bs}")
+            torch.testing.assert_close(a.reshape(-1), b.reshape(-1), msg=f"{name} sync vs async staged bs={bs}")
+            torch.testing.assert_close(a.reshape(-1), c.reshape(-1), msg=f"{name} staged vs fallback bs={bs}")
 
 
 def test_decode_input_data_per_tensor_path():
-    """Fallback: async scheduling forces per-tensor copies."""
+    """Fallback: an async pipeline queue deeper than two batches forces the
+    per-tensor copies (the packed slots would be rearranged before the transfer)."""
     for bs in BS_CASES:
-        _, out = _run(bs, async_scheduling=True)
+        r, out = _run(bs, async_scheduling=True, max_concurrent_batches=3)
         pos, tok, tb, nsched, ctx = _case_input(bs)
         _assert(out, bs, pos, tok, ctx)
+        assert r._decode_async_packed_idx == 0 and r._decode_packed_idx == 0, \
+            "no staging must happen with an async batch-queue depth above two"
 
 
-def test_decode_input_data_oversize_fallback():
-    """A plain batch too large for the packed buffer uses per-tensor copies."""
+def test_decode_input_data_async_packed_path():
+    """Async fast path: slot_mapping and positions come back from the separate
+    packed buffer, while token_ids stays on the async path's own copy."""
+    for bs in BS_CASES:
+        r, out = _run(bs, async_scheduling=True)
+        pos, tok, tb, nsched, ctx = _case_input(bs)
+        _assert(out, bs, pos, tok, ctx)
+        p = out.position_ids
+        s = out.attn_metadata.slot_mapping
+        t = out.token_ids
+        assert p.untyped_storage().data_ptr() == s.untyped_storage().data_ptr(), \
+            "async fast path must serve slot_mapping/positions from one packed buffer"
+        assert t.untyped_storage().data_ptr() != p.untyped_storage().data_ptr(), \
+            "token_ids must keep the async path's own copy"
+        assert r._decode_async_packed_idx == 1, "async staged buffer index must flip after a run"
+        assert r._decode_packed_idx == 0, "the sync packed buffer must stay unused"
+
+
+def test_decode_input_data_async_oversize_fallback():
+    """A batch too large for the async packed buffer uses per-tensor copies."""
     bs, max_num_tokens = 32, 16
-    r, out = _run(bs, async_scheduling=False, max_num_tokens=max_num_tokens)
+    r, out = _run(bs, async_scheduling=True, max_num_tokens=max_num_tokens)
     pos, tok, tb, nsched, ctx = _case_input(bs)
     _assert(out, bs, pos, tok, ctx)
-    assert r._decode_packed_idx == 0, "no staging must happen above max_num_tokens"
+    assert r._decode_async_packed_idx == 0, "no staging must happen above max_num_tokens"
