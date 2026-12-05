@@ -5,11 +5,11 @@
 Plain decode input prep builds the HPU graph inputs on the host and copies them
 to the device; on a CPU host the copies land on the same device, so the position
 / token / slot dtypes, shapes and values the attention kernels consume can be
-asserted without a Gaudi card. The packed staging fast path (sync: one packed
-buffer for slots/positions/token_ids; async scheduling: a separate packed
-buffer for slots/positions) and the original per-tensor fallback are exercised
-through the real function, and each path must stay dtype/shape/value identical
-to the fallback.
+asserted without a Gaudi card. The packed staging fast path (sync: a packed
+buffer for slots/positions/token_ids, async scheduling: the same buffer with
+slot_mapping and positions only) and the original per-tensor fallback are
+exercised through the real function, and each path must stay dtype/shape/value
+identical to the fallback.
 """
 import sys
 import types
@@ -123,16 +123,13 @@ def _init(max_num_tokens=MAX_NUM_TOKENS):
     r.positions_cpu = torch.arange(pos_cap, dtype=torch.int64)
     r.input_ids_cpu = (torch.arange(pos_cap, dtype=torch.int32) % 100000) + 7
     r.speculative_config = None
+    # stage into the same buffer the product allocates in __init__ (2 * max_num_tokens
+    # int64 words, two pinned slots)
     r._decode_packed_cpu = [
         torch.zeros(2 * max_num_tokens, dtype=torch.int64),
         torch.zeros(2 * max_num_tokens, dtype=torch.int64),
     ]
     r._decode_packed_idx = 0
-    r._decode_async_packed_cpu = [
-        torch.zeros(4 * max_num_tokens, dtype=torch.int64),
-        torch.zeros(4 * max_num_tokens, dtype=torch.int64),
-    ]
-    r._decode_async_packed_idx = 0
     r.vllm_config = SimpleNamespace(max_concurrent_batches=2)
     bm = HPUBucketingManager()
     bm.initialize(max_num_seqs=max(64, max_num_tokens),
@@ -244,13 +241,12 @@ def test_decode_input_data_per_tensor_path():
         r, out = _run(bs, async_scheduling=True, max_concurrent_batches=3)
         pos, tok, tb, nsched, ctx = _case_input(bs)
         _assert(out, bs, pos, tok, ctx)
-        assert r._decode_async_packed_idx == 0 and r._decode_packed_idx == 0, \
-            "no staging must happen with an async batch-queue depth above two"
+        assert r._decode_packed_idx == 0, "no staging must happen with an async batch-queue depth above two"
 
 
 def test_decode_input_data_async_packed_path():
-    """Async fast path: slot_mapping and positions come back from the separate
-    packed buffer, while token_ids stays on the async path's own copy."""
+    """Async fast path: slot_mapping and positions come back from the packed
+    buffer, while token_ids stays on the async path's own copy."""
     for bs in BS_CASES:
         r, out = _run(bs, async_scheduling=True)
         pos, tok, tb, nsched, ctx = _case_input(bs)
@@ -259,11 +255,29 @@ def test_decode_input_data_async_packed_path():
         s = out.attn_metadata.slot_mapping
         t = out.token_ids
         assert p.untyped_storage().data_ptr() == s.untyped_storage().data_ptr(), \
-            "async fast path must serve slot_mapping/positions from one packed buffer"
+            "async fast path must serve slot_mapping/positions from the packed buffer"
         assert t.untyped_storage().data_ptr() != p.untyped_storage().data_ptr(), \
             "token_ids must keep the async path's own copy"
-        assert r._decode_async_packed_idx == 1, "async staged buffer index must flip after a run"
-        assert r._decode_packed_idx == 0, "the sync packed buffer must stay unused"
+        assert r._decode_packed_idx == 1, "staged buffer index must flip after a run"
+
+
+def test_decode_input_data_async_double_buffering():
+    """The packed staging is double-buffered: consecutive async steps must
+    stage into different CPU slots and the third must reuse the first."""
+    for bs in BS_CASES:
+        r = _init(MAX_NUM_TOKENS)
+        r.use_async_scheduling = True
+        pos, tok, tb, nsched, ctx = _case_input(bs)
+        r.positions_cpu[:bs] = pos
+        r.input_ids_cpu[:bs] = tok
+        fn = HPUModelRunner._create_decode_input_data.__get__(r)
+        root = r._decode_packed_cpu[0].untyped_storage().data_ptr()
+        ptrs = []
+        for _ in range(3):
+            fn(bs, nsched, ctx, tb)
+            ptrs.append(r._decode_packed_cpu[r._decode_packed_idx ^ 1].untyped_storage().data_ptr())
+        assert ptrs[0] == root and ptrs[0] != ptrs[1] and ptrs[1] != ptrs[2] and ptrs[0] == ptrs[2], \
+            "consecutive async steps must use different CPU slots and the third must reuse the first"
 
 
 def test_decode_input_data_async_oversize_fallback():
@@ -272,4 +286,4 @@ def test_decode_input_data_async_oversize_fallback():
     r, out = _run(bs, async_scheduling=True, max_num_tokens=max_num_tokens)
     pos, tok, tb, nsched, ctx = _case_input(bs)
     _assert(out, bs, pos, tok, ctx)
-    assert r._decode_async_packed_idx == 0, "no staging must happen above max_num_tokens"
+    assert r._decode_packed_idx == 0, "no staging must happen above max_num_tokens"
