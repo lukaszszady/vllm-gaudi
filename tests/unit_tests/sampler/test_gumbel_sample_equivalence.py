@@ -23,6 +23,7 @@ def _load_module():
     repo = Path(__file__).resolve().parents[3]
     path = repo / "vllm_gaudi/v1/_vendored/sample/ops/topk_topp_sampler.py"
     spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     spec.loader.exec_module(module)
