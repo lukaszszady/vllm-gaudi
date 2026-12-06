@@ -11,6 +11,7 @@ from itertools import cycle
 from unittest.mock import patch
 
 from vllm_gaudi.v1._vendored.sample.metadata import SamplingMetadata
+from vllm_gaudi.v1._vendored.sample.ops import topk_topp_sampler
 from vllm_gaudi.v1._vendored.sample.sampler import Sampler
 
 from vllm.utils.torch_utils import set_random_seed
@@ -202,32 +203,16 @@ def test_sampler_top_p_top_k_min_p(batch_size: int, top_k: int, top_p: float, mi
     sampling_params = _create_sampling_params(temperature=1.0, seed=SEED, top_k=top_k, top_p=top_p, min_p=min_p)
     sampling_metadata = _prepare_metadata(batch_size, sampling_params)
 
-    sample_logits = None
-
-    def _mock_gumbel_sample(
-        logits: torch.Tensor,
-        generators: dict[int, torch.Generator],
-    ) -> torch.Tensor:
-        nonlocal sample_logits
-        # The logits land in gumbel_sample after top-k/top-p masking;
-        # resample the uniform weights from them so the test still asserts only
-        # kept tokens are selected.
-        sample_logits = logits
-        probs = logits.softmax(dim=-1, dtype=torch.float32)
-        q = torch.empty_like(probs)
-
-        if len(generators) != probs.shape[0]:
-            q.exponential_()
-        if generators:
-            for i, generator in generators.items():
-                q[i].exponential_(generator=generator)
-        return probs.div_(q).argmax(dim=-1).view(-1)
-
-    with patch("vllm_gaudi.v1._vendored.sample.ops.topk_topp_sampler.gumbel_sample", _mock_gumbel_sample):
+    with patch(
+            "vllm_gaudi.v1._vendored.sample.ops.topk_topp_sampler.gumbel_sample",
+            wraps=topk_topp_sampler.gumbel_sample,
+    ) as spy:
         sampler_output = sampler(
             logits=logits,
             sampling_metadata=sampling_metadata,
         )
+    # Gumbel sampling operates after top-k/top-p masking
+    sample_logits = spy.call_args.args[0]
 
     sample_probs = sample_logits.softmax(dim=-1, dtype=torch.float32)
     sampled_ids = sampler_output.sampled_token_ids.flatten()
