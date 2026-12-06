@@ -33,6 +33,7 @@ class StackedFp8MoE(torch.nn.Module):
 
         self.quant_input = op.quant_input
         self._moe = op.dynamic_moe_op
+        self._get_extra_kwargs = op.orig_mod._get_extra_kwargs
         self.experts_min = op.experts_min
         self.experts_max = op.experts_max
         self.scale_input = op.scale_input
@@ -42,6 +43,7 @@ class StackedFp8MoE(torch.nn.Module):
 
     def forward(self, hidden_states, expert_routing_table, router_weights, permuted_weights=True, activation="silu"):
         qinput = self.quant_input(hidden_states)
+        tokens_num = qinput.shape[0]
         return self._moe(hidden_states=qinput,
                          expert_routing_table=expert_routing_table,
                          router_weights=router_weights,
@@ -54,7 +56,8 @@ class StackedFp8MoE(torch.nn.Module):
                          permuted_weights=False,
                          activation=activation,
                          experts_min=self.experts_min,
-                         experts_max=self.experts_max)
+                         experts_max=self.experts_max,
+                         **self._get_extra_kwargs(tokens_num))
 
 
 def _eligible(op) -> bool:

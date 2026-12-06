@@ -692,18 +692,14 @@ class VllmMixtureOfExpertsOpBase(torch.nn.Module):
         self.dispatch_func = dispatch_fn
 
     def _get_extra_kwargs(self, tokens_num: int):
+        kwargs = {"total_experts": self.global_num_experts}
         if self.chunk_size_list:
             chunk_size = self.chunk_size_list[-1]
             for idx, threshold in enumerate(self.token_boundary_list):
                 if tokens_num <= threshold:
                     chunk_size = self.chunk_size_list[idx]
                     break
-            kwargs = {
-                "chunk_size": chunk_size,
-                "total_experts": self.global_num_experts,
-            }
-        else:
-            kwargs = {}
+            kwargs["chunk_size"] = chunk_size
         return kwargs
 
     def _get_dispatch_func(self):
