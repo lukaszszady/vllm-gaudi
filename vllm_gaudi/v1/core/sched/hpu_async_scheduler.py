@@ -40,11 +40,12 @@ class HPUAsyncScheduler(HPUScheduler, AsyncScheduler):
                 ``schedule(self._should_throttle_prefills())`` positionally.
         """
         self._step_prefill_req_ids: set[str] = set()
-        # Drop the deferral marks of requests that left the waiting queues.
-        _in_waiting = {r.request_id for r in self.waiting}
-        _in_waiting.update(r.request_id for r in self.kv_holding_waiting)
-        _in_waiting.update(r.request_id for r in self.async_kv_waiting)
-        self._wpp_waiting_defs &= _in_waiting
+        if self._wpp_waiting_defs:
+            # Drop the deferral marks of requests that left the waiting queues.
+            _in_waiting = {r.request_id for r in self.waiting}
+            _in_waiting.update(r.request_id for r in self.kv_holding_waiting)
+            _in_waiting.update(r.request_id for r in self.async_kv_waiting)
+            self._wpp_waiting_defs &= _in_waiting
         output = super().schedule(throttle_prefills)
         for request in self.running:
             # vLLM Request no longer exposes num_cached_tokens on newer
@@ -69,8 +70,11 @@ class HPUAsyncScheduler(HPUScheduler, AsyncScheduler):
     def _reserve_prefill_lookahead(self, request: Request, num_computed_tokens: int, num_new_tokens: int) -> int:
         """HPU override of the prefill-lookahead hook.
 
-        With VLLM_WHOLE_PROMPT_PREFILL a waiting request is deferred once so
-        its remaining prompt is prefilled whole in an empty step.
+        With VLLM_HPU_MIN_PREFILL_CHUNK, a waiting request whose first chunk
+        would be smaller than min(threshold, remaining) is deferred while the
+        step already carries a prefill. With VLLM_WHOLE_PROMPT_PREFILL a
+        waiting request is deferred once so its remaining prompt is prefilled
+        whole in an empty step.
         """
         num_new_tokens = super()._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
         if num_new_tokens == 0:

@@ -11,7 +11,7 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig, KVCacheGroup)
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 import vllm_gaudi.envs as gaudi_envs
@@ -174,6 +174,46 @@ def test_split_shape_prompt_fitting_fresh_step_scheduled(whole_prompt):
         sched = _scheduler(HPUAsyncScheduler)
         _add(sched, ("a", 500), ("s", 324))
         assert _run(sched, 1) == [{"a": 500, "s": 324}]
+
+
+def test_threshold_split_prompt_matches_off_schedule(whole_prompt):
+    """With long_prefill_token_threshold=300 a 600 prompt is split from the first step by the
+    threshold, not the step budget; the whole-prompt rule must not defer such a split, so the
+    schedule equals the gate-off one."""
+    for env in ("1", None):
+        whole_prompt(env)
+        sched = _scheduler(HPUAsyncScheduler, long_prefill_token_threshold=300)
+        _add(sched, ("a", 600), ("b", 600))
+        assert _run(sched, 4) == [{"a": 300, "b": 300}, {"a": 300, "b": 300}, {"a": 1, "b": 1}, {"a": 1, "b": 1}]
+
+
+def test_waiting_prompts_deferred_behind_long_prefill(whole_prompt):
+    """A whole prompt and a shorter prompt waiting behind a long prefill: the gate-off step feeds
+    both a head chunk, the gate defers both once so the next step runs the whole prompt full and
+    the shorter one takes the remainder."""
+    whole_prompt(None)
+    off = _scheduler(HPUAsyncScheduler)
+    _add(off, ("r0", 800), ("x1", 500), ("L", 758))
+    assert _run(off, 3) == [{"r0": 800, "x1": 224}, {"r0": 1, "x1": 276, "L": 747}, {"r0": 1, "x1": 1, "L": 11}]
+    whole_prompt("1")
+    on = _scheduler(HPUAsyncScheduler)
+    _add(on, ("r0", 800), ("x1", 500), ("L", 758))
+    assert _run(on, 3) == [{"r0": 800}, {"r0": 1, "x1": 500, "L": 523}, {"r0": 1, "x1": 1, "L": 235}]
+
+
+def test_deferral_mark_pruned_when_request_left(whole_prompt):
+    """A once-deferred request that is aborted keeps a stale deferral mark until the next
+    schedule, which drops it; the mark never survives the request."""
+    whole_prompt("1")
+    sched = _scheduler(HPUAsyncScheduler)
+    _add(sched, ("a", 2500), ("s", 150))
+    assert _run(sched, 2) == [{"a": 1024}, {"a": 1023}]
+    assert sched._wpp_waiting_defs == {"s"}
+    _add(sched, ("t2", 300))
+    sched.finish_requests(["s"], RequestStatus.FINISHED_ABORTED)
+    assert sched._wpp_waiting_defs == {"s"}
+    assert _run(sched, 2) == [{"t2": 300}, {"t2": 1}]
+    assert sched._wpp_waiting_defs == set()
 
 
 def test_split_shape_prompt_longer_than_fresh_step(whole_prompt):
