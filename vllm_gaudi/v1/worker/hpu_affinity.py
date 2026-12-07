@@ -4,27 +4,7 @@
 # This source code is licensed under the Apache 2.0 license found in the
 # LICENSE file in the root directory of this source tree.
 ###############################################################################
-"""Optional CPU/NUMA affinity of an HPU worker process.
-
-Ray workers start without any CPU affinity, so the host Python of a rank may
-run on a different NUMA node than its card. ``VLLM_HPU_BIND_NUMA`` pins the
-process (and every thread created afterwards, as they inherit the mask) to:
-
-* ``1``    - all CPUs of the NUMA node the card is attached to,
-* ``core`` - a disjoint slice of the physical cores of that node (hyperthread
-  siblings included); the node's cores are split evenly among the cards
-  attached to it, so ranks do not compete for the same cores,
-* ``0``    - (default) no binding; the affinity is only logged.
-
-Call it AFTER the device is acquired: the card is the one whose ``/dev/accel``
-node the process holds open (``/proc/self/fd`` -> ``/sys/class/accel/accelN/device``
--> PCI address). Ray workers all see the node-wide ``HABANA_VISIBLE_MODULES``
-(the platform sets RAY_EXPERIMENTAL_NOSET_HABANA_VISIBLE_MODULES), so that env and
-``HL_VISIBLE_PCI_ADDRESS`` are only a fallback, used when they name exactly one card; the log names the source.
-Only mode ``core`` resizes the torch thread pool (to the physical cores of the rank's slice).
-The mask is applied to every thread of the process. Nothing here raises: on any
-failure the process stays unbound.
-"""
+"""Optional CPU/NUMA affinity of an HPU worker process; see env_variables.md, VLLM_HPU_BIND_NUMA."""
 
 import contextlib
 import glob
