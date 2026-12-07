@@ -4241,25 +4241,23 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_tokens_per_req = num_tokens_per_req + [0] * (padded_batch_size - num_decodes)
 
         block_tables_list = []
-        if num_tokens == 1:
-            cols = max(num_blocks)
-            table_entries = block_table_cpu_tensor.numpy()[:num_decodes, :cols].tolist()
-        else:
-            # the seed token (no drafts) reaches block ceil((max(ctx) + 1) / bs);
-            # a row with drafts never needs more
-            cols = int((context_lens[:num_decodes].astype(np.int64).max() + num_tokens - 1) // decode_block_size + 1)
-            table_entries = block_table_cpu_tensor.numpy()[:num_decodes, :cols].tolist()
-        ntr = num_tokens_per_req[:num_decodes]
-        for i in range(num_decodes):
-            tl_i = table_entries[i]
-            n = int(num_blocks[i])
-            tl = tl_i[:n]
+        bt_np = block_table_cpu_tensor.numpy()
+        for i, n in enumerate(num_blocks):
+            seq_block_table = bt_np[i, :n].tolist()
+            assert len(seq_block_table) == n
+            if num_tokens == 1:
+                block_tables_list.append(seq_block_table)
+                continue
+            # Spec decode: row j is the token at position context_lens[i] + j
+            # and must attend up to and including itself, which can already be
+            # in the next block. Padded rows (beyond the request's own tokens)
+            # write to dummy slots below and only need a single block.
             for j in range(num_tokens):
-                if j < ntr[i]:
+                if j < num_tokens_per_req[i]:
                     n_j = (int(context_lens[i]) + j) // decode_block_size + 1
-                    block_tables_list.append(tl if n_j == n else tl_i[:n_j])
+                    block_tables_list.append(seq_block_table if n_j == n else bt_np[i, :n_j].tolist())
                 else:
-                    block_tables_list.append(tl[:1])
+                    block_tables_list.append(seq_block_table[:1])
 
         ###################################
         # initialize positions with padding
@@ -4344,8 +4342,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             # Padded tokens of requests with fewer drafts than the others sit at
             # position 0 (from the zeros init); writing their KV there would
             # clobber the request's first token. Send them to dummy slots as well.
-            pad_token_mask = torch.arange(num_tokens)[None, :] >= torch.tensor(num_tokens_per_req[:num_decodes])[:,
-                                                                                                                 None]
+            pad_token_reqs = torch.tensor(num_tokens_per_req[:num_decodes])
+            pad_token_mask = torch.arange(num_tokens)[None, :] >= pad_token_reqs[:, None]
         n_dummy_rows = (padded_batch_size - num_decodes) * num_tokens
         n_pad_tokens = int(pad_token_mask.sum()) if pad_token_mask is not None else 0
         if n_dummy_rows or n_pad_tokens:
