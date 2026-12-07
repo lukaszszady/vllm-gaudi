@@ -98,6 +98,8 @@ MAX_NUM_TOKENS = 64
 BS_CASES = [1, 2, 4, 8, 16, 32]
 # pad block whose pad row tops out at the int32 bound: int64 restore must sign-extend, not wrap
 LARGE_PAD_BLOCK_ID = (2**31 - 1 - (BLOCK_SIZE - 1)) // BLOCK_SIZE
+# spec_decode (num_tokens=2) contexts: block-boundary crossings, two-block rows and short rows
+SPEC_CTX = [127, 126, 0, 125, 128, 200, 127, 64]
 
 
 def _init(max_num_tokens=MAX_NUM_TOKENS, pad_block_id=-1):
@@ -213,6 +215,180 @@ def _assert_full_slots(out, bs, ctx, pad_block_id):
     s = out.attn_metadata.slot_mapping.reshape(-1)
     e = _expected_full_slots(s.numel(), bs, ctx, pad_block_id)
     torch.testing.assert_close(s, e, msg=f"full slot_mapping bs={bs}")
+
+
+def _spec_case(bs=8):
+    """Spec decode: two scheduled tokens per request, deterministic contexts
+    spanning block-boundary crossings (pos%128==0), two-block rows, and short
+    rows, with non-identity block ids."""
+    num_tokens = 2
+    ctx = list(SPEC_CTX[:bs])
+    pos = torch.zeros(bs * num_tokens, dtype=torch.int64)
+    tok = torch.zeros(bs * num_tokens, dtype=torch.int32)
+    tb = torch.zeros((bs, 8), dtype=torch.int32)
+    nsched = [num_tokens] * bs
+    for i in range(bs):
+        c = ctx[i]
+        # positions: token j sits at context_lens[i]+j (seed token + draft)
+        pos[i * num_tokens] = c
+        pos[i * num_tokens + 1] = c + 1
+        tok[i * num_tokens] = (i % 64) + 3
+        tok[i * num_tokens + 1] = (i % 64) + 4
+        # longest block the draft token can land in, in kernel-block units
+        n = max((c + 1) // BLOCK_SIZE, (c + 2) // BLOCK_SIZE) + 1
+        tb[i, :n] = torch.arange(n, dtype=torch.int32) + 100 + i
+    return pos, tok, tb, nsched, np.array(ctx, dtype=np.int64), num_tokens
+
+
+def _expected_spec(bs, pos, tok, ctx, num_tokens):
+    """Closed-form positions / token_ids / slots for the num_tokens=2 rows."""
+    e_pos = []
+    e_tok = []
+    e_slot = []
+    for i in range(bs):
+        c = int(ctx[i])
+        for j in range(num_tokens):
+            p = c + j
+            e_pos.append(p)
+            e_tok.append(int(tok[i * num_tokens + j]))
+            blk = p // BLOCK_SIZE
+            off = p % BLOCK_SIZE
+            # block id from row i's own offset table (base 100+i)
+            e_slot.append(((blk + 100 + i) * BLOCK_SIZE) + off)
+    # positions come back int64: the spec path re-exports them through the int64
+    # padded_index buffer (positions.num_tokens == 2)
+    return (torch.tensor(e_pos,
+                         dtype=torch.int64), torch.tensor(e_tok,
+                                                          dtype=torch.int32), torch.tensor(e_slot, dtype=torch.int64))
+
+
+def _run_spec(bs=8, async_scheduling=False, max_num_tokens=MAX_NUM_TOKENS, pad_block_id=-1):
+    r = _init(max_num_tokens, pad_block_id=pad_block_id)
+    r.use_async_scheduling = async_scheduling
+    pos, tok, tb, nsched, ctx, num_tokens = _spec_case(bs)
+    r.positions_cpu[:bs * num_tokens] = pos
+    r.input_ids_cpu[:bs * num_tokens] = tok
+    out = HPUModelRunner._create_decode_input_data.__get__(r)(bs, nsched, ctx, tb)
+    return r, out, (pos, tok, ctx, num_tokens)
+
+
+def test_decode_input_data_spec_flat_scatter_and_query_loc():
+    """The num_tokens=2 path: flat scatter over the preallocated positions /
+    token_ids buffers and the vectorized query_start_loc / logits_indices must
+    carry each request's seed + draft tokens to the right physical slots."""
+    for bs in (1, 2, 8):
+        for async_scheduling in (False, True):
+            for pad_block_id in (-1, LARGE_PAD_BLOCK_ID):
+                r, out, (pos, tok, ctx, num_tokens) = _run_spec(bs, async_scheduling, pad_block_id=pad_block_id)
+                e_pos, e_tok, e_slot = _expected_spec(bs, pos, tok, ctx, num_tokens)
+                p = out.position_ids.reshape(-1)[:bs * num_tokens].to(torch.int64)
+                t = out.token_ids.reshape(-1)[:bs * num_tokens]
+                s = out.attn_metadata.slot_mapping.reshape(-1)[:bs * num_tokens]
+                # positions may come back int64: in the packed path the high copy
+                # casts the whole staging to int64
+                assert out.token_ids.dtype == torch.int32
+                assert out.attn_metadata.slot_mapping.dtype == torch.int64
+                torch.testing.assert_close(p, e_pos, msg=f"positions spec bs={bs} async={async_scheduling}")
+                torch.testing.assert_close(t, e_tok, msg=f"token_ids spec bs={bs} async={async_scheduling}")
+                torch.testing.assert_close(s, e_slot, msg=f"slot_mapping spec bs={bs} async={async_scheduling}")
+                # query_start_loc / logits_indices: last token of each request
+                li = out.logits_indices.reshape(-1)[:bs]
+                expect_li = torch.tensor([i * num_tokens + (num_tokens - 1) for i in range(bs)], dtype=torch.int32)
+                torch.testing.assert_close(li, expect_li, msg=f"logits_indices spec bs={bs} async={async_scheduling}")
+
+
+def test_decode_input_data_spec_mixed_drafts_pad_slots():
+    """Mixed draft counts per request (nsched=[2,1,2,1], num_tokens=2).
+
+    Requests with fewer scheduled tokens than the batch max carry padding rows
+    in the [batch, num_tokens] grid; those rows must land in dummy slots (the
+    pad block row) rather than address a real block. The real token slots, the
+    padded-token slots (closed form PAD_SLOT_ID + k % BLOCK_SIZE, k continuing
+    after the real rows) and logits_indices (last token per request) are all
+    checked in closed form, independent of the implementation.
+    """
+    bs = 4
+    nsched = [2, 1, 2, 1]
+    num_tokens = 2
+    # contexts chosen at/around the 128 boundary so the per-row n_j spans blocks
+    ctx = [100, 127, 255, 1]
+    pad = LARGE_PAD_BLOCK_ID
+    r = _init(MAX_NUM_TOKENS, pad_block_id=pad)
+    pad_slot = pad * BLOCK_SIZE
+
+    # positions_cpu / input_ids_cpu are packed contiguously in row order
+    # (total_num_scheduled_tokens cells, no per-row padding gap); the flat
+    # scatter inside the runner restores the grid from them.
+    total = sum(nsched)
+    positions = torch.zeros(total, dtype=torch.int64)
+    tokens = torch.zeros(total, dtype=torch.int32)
+    tb = torch.zeros((bs, 8), dtype=torch.int32)
+    k = 0
+    for i in range(bs):
+        c = ctx[i]
+        for j in range(nsched[i]):
+            positions[k] = c + j
+            tokens[k] = k + 40
+            k += 1
+        # every logical block any token of this request may attend to, offset ids
+        n = (c + nsched[i]) // BLOCK_SIZE + 1
+        tb[i, :n] = torch.arange(n, dtype=torch.int32) + 100 + i
+    ctx_np = np.array(ctx, dtype=np.int64)
+    r.positions_cpu[:total] = positions
+    r.input_ids_cpu[:total] = tokens
+    out = HPUModelRunner._create_decode_input_data.__get__(r)(bs, nsched, ctx_np, tb)
+
+    assert out.token_ids.dtype == torch.int32
+    assert out.attn_metadata.slot_mapping.dtype == torch.int64
+    s = out.attn_metadata.slot_mapping.reshape(-1)
+
+    # closed-form expected slots: real tokens address their own row's block
+    # (base 100+i); padded grid cells go to the pad row, advancing one slot
+    # each in flattened row-major order (k continuing after the real rows)
+    e = []
+    k = 0
+    for i in range(bs):
+        c = ctx[i]
+        for j in range(num_tokens):
+            if j < nsched[i]:
+                p = c + j
+                blk = p // BLOCK_SIZE
+                off = p % BLOCK_SIZE
+                e.append((blk + 100 + i) * BLOCK_SIZE + off)
+            else:
+                e.append(pad_slot + k % BLOCK_SIZE)
+                k += 1
+    torch.testing.assert_close(s[:bs * num_tokens],
+                               torch.tensor(e, dtype=torch.int64),
+                               msg="mixed-draft slot_mapping closed form")
+
+    # token_ids: grid cell (i, j) holds request i's j-th packed token, else 0
+    row_start = np.concatenate(([0], np.cumsum(np.asarray(nsched, dtype=np.int64))[:-1]))
+    t = out.token_ids.reshape(-1)
+    et = []
+    for i in range(bs):
+        for j in range(num_tokens):
+            et.append(int(tokens[row_start[i] + j]) if j < nsched[i] else 0)
+    torch.testing.assert_close(t[:bs * num_tokens],
+                               torch.tensor(et, dtype=torch.int32),
+                               msg="mixed-draft token_ids closed form")
+
+    # positions: token j sits at context_lens[i] + j; padded cells are 0
+    p = out.position_ids.reshape(-1)
+    ep = []
+    for i in range(bs):
+        for j in range(num_tokens):
+            ep.append(ctx[i] + j if j < nsched[i] else 0)
+    torch.testing.assert_close(p[:bs * num_tokens].to(torch.int64),
+                               torch.tensor(ep, dtype=torch.int64),
+                               msg="mixed-draft positions closed form")
+
+    # logits_indices: last token index of each request in the flat column-major
+    # grid (i * num_tokens + nsched[i] - 1), incl. the odd ones for 1-draft rows
+    li = out.logits_indices.reshape(-1)[:bs]
+    expect_li = torch.tensor([i * num_tokens + (n - 1) for i, n in enumerate(nsched)], dtype=torch.int32)
+    torch.testing.assert_close(li, expect_li, msg="mixed-draft logits_indices")
+    assert expect_li.tolist() == [1, 2, 5, 6]
 
 
 def _run(bs, async_scheduling, max_num_tokens=MAX_NUM_TOKENS, max_concurrent_batches=2, pad_block_id=-1):
