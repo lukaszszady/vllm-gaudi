@@ -36,9 +36,9 @@ from vllm.v1.outputs import (DraftTokenIds, AsyncModelRunnerOutput, ModelRunnerO
 from vllm.v1.worker.utils import bind_kv_cache
 from vllm_gaudi.extension.bucketing.common import HPUBucketingManager
 from vllm_gaudi.utils import is_fake_hpu
-from vllm_gaudi.kimi_k3_gate import is_kimi_k3_vllm_config
 from vllm_gaudi.v1.worker.host_headroom import host_identity, host_memory_headroom_bytes
-from vllm_gaudi.v1.worker.hpu_affinity import (apply_affinity, bind_mode)
+from vllm_gaudi.kimi_k3_gate import is_kimi_k3_vllm_config
+from vllm_gaudi.v1.worker.hpu_affinity import apply_affinity, bind_mode
 from vllm_gaudi.v1.worker.hpu_model_runner import (HPUModelRunner, _GDN_MAMBA_TYPES, _rebind_moe_expert_weights)
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
