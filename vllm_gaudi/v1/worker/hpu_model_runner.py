@@ -689,22 +689,24 @@ class AsyncHPUModelRunnerOutput(AsyncModelRunnerOutput):
         # deallocated until we finish copying it to the host.
         self._sampled_token_ids = sampled_token_ids
 
-        # A per-step pinned buffer (and fresh event) keeps each step's copy
-        # isolated from the next one's, which may already be in flight. The
-        # pinned destination lets the lazy backend issue the non-blocking D2H
-        # without joining the pending replay.
-        self._async_copy_ready_event = torch.hpu.Event()
-        default_stream = torch.hpu.current_stream()
-        with torch.hpu.stream(async_output_copy_stream):
-            async_output_copy_stream.wait_stream(default_stream)
-            self._sampled_token_ids_cpu = torch.empty_like(sampled_token_ids, device='cpu', pin_memory=True)
-            self._sampled_token_ids_cpu.copy_(sampled_token_ids, non_blocking=True)
-            if resume_valid is None:
-                self._resume_valid_cpu = None
-            else:
-                self._resume_valid_cpu = torch.empty_like(resume_valid, device='cpu', pin_memory=True)
-                self._resume_valid_cpu.copy_(resume_valid, non_blocking=True)
-            self._async_copy_ready_event.record()
+if os.getenv("VLLM_HPU_ASYNC_REPLAY", "0") == "1":
+            # A per-step pinned buffer (and fresh event) keeps each step's copy
+            # isolated from the next one's, which may already be in flight. The
+            # pinned destination lets the lazy backend issue the non-blocking D2H
+            # without joining the pending replay.
+if os.getenv("VLLM_HPU_ASYNC_REPLAY", "0") == "1":
+                self._async_copy_ready_event = torch.hpu.Event()
+                default_stream = torch.hpu.current_stream()
+                with torch.hpu.stream(async_output_copy_stream):
+                    async_output_copy_stream.wait_stream(default_stream)
+                    self._sampled_token_ids_cpu = torch.empty_like(sampled_token_ids, device='cpu', pin_memory=True)
+                    self._sampled_token_ids_cpu.copy_(sampled_token_ids, non_blocking=True)
+                    if resume_valid is None:
+                        self._resume_valid_cpu = None
+                    else:
+                        self._resume_valid_cpu = torch.empty_like(resume_valid, device='cpu', pin_memory=True)
+                        self._resume_valid_cpu.copy_(resume_valid, non_blocking=True)
+                    self._async_copy_ready_event.record()
 
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.
@@ -1354,7 +1356,7 @@ def _maybe_wrap_in_hpu_graph(*args, **kwargs):
     # asynchronous: replay on the bridge launch thread, so the host can build
     # the next step while this step's device work runs.
     return htorch.hpu.wrap_in_hpu_graph(HpuModelAdapter(*args, **kwargs), disable_tensor_cache=True,
-                                        asynchronous=True) if htorch.utils.internal.is_lazy() else HpuModelAdapter(
+                                        asynchronous=(os.getenv("VLLM_HPU_ASYNC_REPLAY", "0") == "1")) if htorch.utils.internal.is_lazy() else HpuModelAdapter(
                                             *args, **kwargs)
 
 
