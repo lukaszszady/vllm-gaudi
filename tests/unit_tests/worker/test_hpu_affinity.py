@@ -1,21 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU-only checks of the hpu_affinity helpers (loaded from file, so no HPU stack is imported).
-
-Covers the VLLM_HPU_BIND_NUMA mode parsing, the cpulist round-trip, and the per-rank core
-slicing on a fabricated 2-socket host (8 cards, 104 CPUs per socket, hyperthread pairs):
-slices must stay node-local, keep whole hyperthread pairs and tile the CPU space without
-double-booking a CPU to two ranks.
-"""
+"""CPU-only checks of the hpu_affinity helpers (loaded from file, so no HPU stack is imported)."""
 import importlib
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
+import torch
 
-# hpu_affinity imports nothing from the HPU stack, and its logger resolves without vllm
-# (vllm_gaudi.extension.logger falls back to stdlib logging); load it from the file the
-# same way test_kimi_k3_gate.py loads the Kimi-K3 gate.
+# hpu_affinity imports nothing from the HPU stack; load it from the file so no HPU driver is needed.
 ROOT = Path(__file__).resolve().parents[3]
 AFFINITY_PATH = ROOT / "vllm_gaudi" / "v1" / "worker" / "hpu_affinity.py"
 
@@ -120,13 +114,71 @@ def test_core_slice_is_shared_when_thin(affinity, tmp_path):
     assert slices[0] & slices[3], "the 4th card must reuse the 1st card's core (3 cores, 4 cards)"
 
 
-def test_apply_affinity_never_raises(affinity, tmp_path, monkeypatch):
-    # a card that cannot be identified must keep the process unbound without raising
+def make_bound_host(tmp_path, pci, cpus):
+    """Fabricates the sysfs/proc of one card on node 0, opened by this process through /dev/accel0.
+
+    The proc tree has self/fd (so the opened-device scan finds the card) but no self/task, which makes
+    the thread-pinning step raise inside the bind path of apply_affinity.
+    """
+    sysfs = tmp_path / "sys"
+    proc = tmp_path / "proc"
+    dev = tmp_path / "dev"
+    for base in (sysfs, proc, dev, dev / "accel"):
+        base.mkdir(parents=True, exist_ok=True)
+
+    def write(rel, text):
+        path = sysfs / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    write("devices/system/node/node0/cpulist", ",".join(map(str, cpus)))
+    for cpu in cpus:  # every CPU is its own physical core
+        write(f"devices/system/cpu/cpu{cpu}/topology/thread_siblings_list", f"{cpu}")
+    pci_dir = sysfs / "bus" / "pci" / "devices" / pci
+    (pci_dir / "accel").mkdir(parents=True)
+    write(f"bus/pci/devices/{pci}/vendor", "0x1da3\n")
+    write(f"bus/pci/devices/{pci}/numa_node", "0\n")
+    write(f"bus/pci/devices/{pci}/local_cpulist", ",".join(map(str, cpus)))
+    write(f"bus/pci/devices/{pci}/accel/accel0/module_id", "0\n")
+    link_dir = sysfs / "class" / "accel" / "accel0"
+    link_dir.mkdir(parents=True)
+    (link_dir / "device").symlink_to(pci_dir)
+    (dev / "accel" / "accel0").touch()
+    (proc / "self" / "fd").mkdir(parents=True)
+    (proc / "self" / "fd" / "7").symlink_to("/dev/accel0")
+    return str(sysfs), str(proc), str(dev)
+
+
+def test_apply_affinity_without_a_card_keeps_mask_and_threads(affinity, tmp_path, monkeypatch):
+    # an unidentifiable card must keep the process unbound: mask and thread count stay as they were
     monkeypatch.setenv("HABANA_VISIBLE_MODULES", "")
     monkeypatch.setenv("HL_VISIBLE_PCI_ADDRESS", "")
     absent = str(tmp_path / "absent")
-    for mode in ("1", "core"):
+    mask = os.sched_getaffinity(0)
+    threads = torch.get_num_threads()
+    for mode in ("1", "core", "0"):
         monkeypatch.setenv("VLLM_HPU_BIND_NUMA", mode)
         affinity.apply_affinity(0, 0, sysfs=absent, proc=absent, dev=absent)
-    monkeypatch.setenv("VLLM_HPU_BIND_NUMA", "0")
-    affinity.apply_affinity(0, 0, sysfs=absent, proc=absent, dev=absent)
+        assert os.sched_getaffinity(0) == mask
+        assert torch.get_num_threads() == threads
+
+
+def test_apply_affinity_bind_path_failure_keeps_mask(affinity, tmp_path, monkeypatch, caplog):
+    # the card is identified through the open device node, then the bind fails inside the thread-pinning
+    # step (no self/task): nothing may propagate, and mask and thread count must stay unchanged
+    cpus = sorted(os.sched_getaffinity(0))[:2]
+    sysfs, proc, dev = make_bound_host(tmp_path, "0000:03:00.0", cpus)
+    monkeypatch.setenv("HABANA_VISIBLE_MODULES", "")
+    monkeypatch.setenv("HL_VISIBLE_PCI_ADDRESS", "")
+    pci, source = affinity.find_card_pci(sysfs, proc)
+    assert (pci, source) == ("0000:03:00.0", "opened-device"), "the fd scan must find the opened card"
+    mask = os.sched_getaffinity(0)
+    threads = torch.get_num_threads()
+    for mode in ("1", "core"):
+        monkeypatch.setenv("VLLM_HPU_BIND_NUMA", mode)
+        with caplog.at_level("WARNING", logger="vllm"):
+            affinity.apply_affinity(0, 0, sysfs=sysfs, proc=proc, dev=dev)
+        assert any("binding failed" in message for message in caplog.messages), \
+            f"mode={mode}: the internal failure was not caught by the bind path"
+        assert os.sched_getaffinity(0) == mask
+        assert torch.get_num_threads() == threads
