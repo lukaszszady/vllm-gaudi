@@ -17,6 +17,7 @@ AFFINITY_PATH = ROOT / "vllm_gaudi" / "v1" / "worker" / "hpu_affinity.py"
 @pytest.fixture(name="affinity")
 def load_affinity():
     spec = importlib.util.spec_from_file_location("hpu_affinity_cpu", AFFINITY_PATH)
+    assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
