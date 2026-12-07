@@ -122,56 +122,6 @@ def granite_causal_conv1d_fn(
     return seq_out.squeeze(0).to(original_dtype)
 
 
-def granite_causal_conv1d_fn_token_major(
-    x: torch.Tensor,
-    weight_t: torch.Tensor,
-    bias: torch.Tensor | None,
-    conv_states: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    load_cache_indices: torch.Tensor,
-    store_cache_indices: torch.Tensor,
-    has_initial_state: torch.Tensor | None = None,
-    activation: str | None = "silu",
-) -> torch.Tensor:
-    """Prefill causal conv1d of one sequence in the (seqlen, dim) layout of the in_proj output.
-
-    Same arithmetic as granite_causal_conv1d_fn without prefix caching (fp32 taps in the same
-    order, then bias, cast, activation), but the sequence stays dim-contiguous: the caller does not
-    transpose the (seqlen, dim) tensor to (dim, seqlen) and back, which were two physical
-    transposes of the whole tensor per Mamba layer (2 x 69 MB for a 4096-token Granite 4.0-H prompt).
-
-    x: (seqlen, dim); weight_t: (width, dim) float32; conv_states: (num_slots, width - 1, dim).
-    Returns the (seqlen, dim) output.
-    """
-    activation = _normalize_activation(activation)
-    original_dtype = x.dtype
-    work_dtype = conv_states.dtype
-    x_work = x.to(work_dtype)
-    seqlen, dim = x_work.shape
-    width = weight_t.shape[0]
-    state_len = width - 1
-
-    zeros = torch.zeros(1, state_len, dim, device=x_work.device, dtype=work_dtype)
-    if has_initial_state is not None:
-        init_state = torch.where(has_initial_state, conv_states[load_cache_indices, -state_len:, :], zeros)
-    else:
-        init_state = zeros
-    seq_input = torch.cat([init_state.reshape(state_len, dim), x_work], dim=0)
-
-    # The state after the last real token (padding follows it); int32 index as in granite_causal_conv1d_fn.
-    end = query_start_loc.to(torch.int32)[-1]
-    idx = torch.arange(state_len, device=x_work.device, dtype=torch.int32) + end
-    conv_states[store_cache_indices, -state_len:, :] = seq_input.index_select(dim=0, index=idx)
-
-    out = seq_input[:seqlen] * weight_t[0]
-    for k in range(1, width):
-        out = out + seq_input[k:k + seqlen] * weight_t[k]
-    if bias is not None:
-        out = out + bias.float()
-    out = _apply_activation(out.to(work_dtype), activation)
-    return out.to(original_dtype)
-
-
 def granite_causal_conv1d_update(
     x: torch.Tensor,
     conv_state: torch.Tensor,
@@ -204,44 +154,6 @@ def granite_causal_conv1d_update(
     )
 
     return reshape_spec.reshape_fn(result)
-
-
-def granite_causal_conv1d_update_token_major(
-    x: torch.Tensor,
-    conv_state: torch.Tensor,
-    weight_t: torch.Tensor,
-    bias: torch.Tensor | None,
-    activation: str | None,
-    load_cache_indices: torch.Tensor,
-    store_cache_indices: torch.Tensor,
-    init_state: torch.Tensor | None = None,
-    store: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Single-token (decode) causal conv1d update in the (batch, width, dim) layout of conv_state.
-
-    Same arithmetic as granite_causal_conv1d_update (fp32 taps in the same order, then bias,
-    cast, activation), but the window stays dim-contiguous: no transposes or concat along dim,
-    and the cache is read/written with dim-0 index_select/index_copy_ instead of
-    gather_nd/scatter_nd.
-
-    x: (batch, dim); conv_state: (num_slots, width - 1, dim); weight_t: (width, dim) float32;
-    init_state: conv_state rows of load_cache_indices if the caller gathered them already (or the
-    dense state rows of the batch); store: write the new state rows back to conv_state.
-    Returns (output, new state rows (batch, width - 1, dim)).
-    """
-    if init_state is None:
-        init_state = conv_state.index_select(0, load_cache_indices)
-    seq_input = torch.cat([init_state, x.to(conv_state.dtype).unsqueeze(1)], dim=1)
-    out = seq_input[:, 0] * weight_t[0]
-    for k in range(1, weight_t.shape[0]):
-        out = out + seq_input[:, k] * weight_t[k]
-    if bias is not None:
-        out = out + bias.float()
-    new_state = seq_input[:, 1:]
-    if store:
-        conv_state.index_copy_(0, store_cache_indices, new_state)
-    out = _apply_activation(out.to(seq_input.dtype), _normalize_activation(activation))
-    return out.to(x.dtype), new_state
 
 
 def granite_causal_conv1d_fn_update(

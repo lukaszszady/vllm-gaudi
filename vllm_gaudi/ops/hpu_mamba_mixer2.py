@@ -41,9 +41,9 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_gaudi.ops.granite_causal_conv1d import (
     granite_causal_conv1d_fn,
-    granite_causal_conv1d_fn_token_major,
+    
     granite_causal_conv1d_update,
-    granite_causal_conv1d_update_token_major,
+    
 )
 from vllm_gaudi.ops import g4_custom_ops
 from vllm_gaudi.ops.ssd_combined import hpu_mamba_chunk_scan_combined_varlen
@@ -1039,17 +1039,16 @@ class HPUMambaMixer2(MambaMixer2):
                     conv_state.index_copy_(0, store_indices_tensor, new_conv)
                     ssm_state.index_copy_(0, store_indices_tensor.long(), new_ssm)
             else:
-                hidden_states_B_C, new_conv = granite_causal_conv1d_update_token_major(
-                    hidden_states_B_C,
-                    conv_state,
-                    self._conv_weight_t,
-                    self.conv1d.bias,
-                    self.activation,
-                    load_indices_tensor,
-                    store_indices_tensor,
-                    init_state=init_conv,
-                    store=store,
-                )
+                            hidden_states_B_C = granite_causal_conv1d_update(
+                hidden_states_B_C,
+                conv_state,
+                self.conv_weights,
+                self.conv1d.bias,
+                self.activation,
+                load_cache_indices=load_indices_tensor,
+                store_cache_indices=store_indices_tensor,
+                query_start_loc=query_start_loc_p,
+            )
                 hidden_states_d, B_d, C_d = self.split_hidden_states_B_C_fn(hidden_states_B_C)
                 y, new_ssm = _ssm_decode_update(
                     ssm_src,
