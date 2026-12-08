@@ -527,8 +527,10 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             )
         else:
             # The dense FP8 MoE path takes the router logits as a dependency (see granite_fp8_moe.py).
-            dense_dep = ({"dense_dep": router_logits} if getattr(layer.moe_op, "dense_wants_logits", False)
-                         and router_logits.dim() == 2 and router_logits.dtype == torch.bfloat16 else {})
+            dense_dep = ({
+                "dense_dep": router_logits
+            } if getattr(layer.moe_op, "dense_wants_logits", False) and router_logits.dim() == 2
+                         and router_logits.dtype == torch.bfloat16 else {})
             output = layer.moe_op(
                 x,
                 topk_ids,

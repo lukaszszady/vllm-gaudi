@@ -63,8 +63,8 @@ PREFILL_TOKEN_MAJOR_CONV = os.environ.get("VLLM_GRANITE_PREFILL_FAST", "0") in (
 # bit-identical with the reference path. Token counts outside the verified ranges use the reference path.
 _GATED_NORM_OP = "mamba2_gated_rmsnorm_v3"
 _GATED_NORM_OP_DECODE = "mamba2_gated_rmsnorm_v4"
-_GATED_NORM_KERNEL = (os.environ.get("VLLM_GRANITE_GATED_NORM_KERNEL", "0") == "1"
-                      and g4_custom_ops.has(_GATED_NORM_OP) and g4_custom_ops.has(_GATED_NORM_OP_DECODE))
+_GATED_NORM_KERNEL = (os.environ.get("VLLM_GRANITE_GATED_NORM_KERNEL", "0") == "1" and g4_custom_ops.has(_GATED_NORM_OP)
+                      and g4_custom_ops.has(_GATED_NORM_OP_DECODE))
 _GATED_NORM_DECODE_MAX_TOKENS = 64
 _GATED_NORM_EXACT_DECODE_MIN = int(os.environ.get("VLLM_GRANITE_GATED_NORM_EXACT_DECODE_MIN", "2"))
 _GATED_NORM_EXACT_DECODE_MAX = int(os.environ.get("VLLM_GRANITE_GATED_NORM_EXACT_DECODE_MAX", "32"))
@@ -117,8 +117,7 @@ def _ssm_decode_update(
     state: ssm_state rows of load_indices if the caller gathered them already.
     """
     nheads, head_dim = x.shape[1], x.shape[2]
-    dt = F.softplus(dt[:, :, None].expand(-1, -1, head_dim) + dt_bias[:, None].expand(-1, head_dim),
-                    threshold=20.0)
+    dt = F.softplus(dt[:, :, None].expand(-1, -1, head_dim) + dt_bias[:, None].expand(-1, head_dim), threshold=20.0)
     dA = torch.exp(dt * A[None, :, None]).unsqueeze(-1)
     dx = (dt * x).unsqueeze(-1)
     if state is None:

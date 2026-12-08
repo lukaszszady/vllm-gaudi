@@ -37,6 +37,7 @@ DENSE_MAX_T = 64
 # so they wait for the router GEMM only and the top-k kernel runs beside them.
 DENSE_GATE_FIRST = os.environ.get("VLLM_G4C_MOE_DENSE_ORDER", "") == "gate_first"
 
+
 def _total_experts_hint(first_unused: int, tokens: int, top_k: int, local_experts: int) -> tuple[int, int]:
     """(total_experts, X): the argument for which the heuristic answers the largest X <= first_unused."""
     best = (0, 0)
@@ -115,8 +116,10 @@ class StackedFp8MoE(torch.nn.Module):
                 # 1 / scale for the cast to fp8, exact for a power of two, same dtype and device as the scale
                 self.d_mid_inv = torch.reciprocal(self.d_mid.float()).to(self.d_mid.dtype)
                 top_k = 10
-                self.register_buffer("d_rows", torch.arange(DENSE_MAX_T, dtype=torch.int32).view(-1, 1).expand(
-                    DENSE_MAX_T, top_k).contiguous().to(self.w12.device), persistent=False)
+                self.register_buffer("d_rows",
+                                     torch.arange(DENSE_MAX_T, dtype=torch.int32).view(-1, 1).expand(
+                                         DENSE_MAX_T, top_k).contiguous().to(self.w12.device),
+                                     persistent=False)
                 need = ["cop_moe_wsum"] + (["cop_copy_dep_bf"] if DENSE_GATE_FIRST else [])
                 from vllm_gaudi.ops import g4_custom_ops
                 missing = [n for n in need if not g4_custom_ops.has(n)]
@@ -144,7 +147,12 @@ class StackedFp8MoE(torch.nn.Module):
         rows = self.d_rows[:T, :k]
         return torch.ops.custom_op.cop_moe_wsum(y, router_weights, ids32, rows)
 
-    def forward(self, hidden_states, expert_routing_table, router_weights, permuted_weights=True, activation="silu",
+    def forward(self,
+                hidden_states,
+                expert_routing_table,
+                router_weights,
+                permuted_weights=True,
+                activation="silu",
                 dense_dep=None):
         if self.dense and DENSE_MIN_T <= hidden_states.shape[0] <= DENSE_MAX_T:
             return self._dense(hidden_states, expert_routing_table, router_weights, dense_dep)
@@ -215,9 +223,10 @@ def install(model: torch.nn.Module) -> int:
     logger.info("Granite FP8 MoE: %d ops with stacked weights, graph inputs per op %s instead of 5 * E + 1%s", done,
                 sorted(inputs), f", skipped {skipped}" if skipped else "")
     if DENSE:
-        logger.info("Granite FP8 MoE: dense experts (VLLM_G4C_MOE_DENSE) for %d <= rows <= %d in %d of %d layers, "
-                    "gate_first %s%s", DENSE_MIN_T, DENSE_MAX_T, dense_on, done, DENSE_GATE_FIRST,
-                    f", op kept: {dense_off}" if dense_off else "")
+        logger.info(
+            "Granite FP8 MoE: dense experts (VLLM_G4C_MOE_DENSE) for %d <= rows <= %d in %d of %d layers, "
+            "gate_first %s%s", DENSE_MIN_T, DENSE_MAX_T, dense_on, done, DENSE_GATE_FIRST,
+            f", op kept: {dense_off}" if dense_off else "")
     if _TAIL_TABLE is not None:
         logger.info("Granite FP8 MoE: first unused chunk per layer from %s (layer:X): %s", _TAIL_TABLE_FILE,
                     " ".join(tail_hints) or "none")
