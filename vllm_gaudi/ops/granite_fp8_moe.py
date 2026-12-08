@@ -1,82 +1,20 @@
-# SPDX-License-Identifier: Apache-2.0
-"""Granite 4.0-H POC, FP8: the MoE op of an INC-converted model with few graph inputs.
-
-INC's PatchedVllmMixtureOfExpertsOp calls mixture_of_experts.fp8_fused_weights with one fp8 weight tensor
-and one scale tensor per expert: 2 * E weights and 3 * E + 1 scales, 361 graph inputs per decoder layer for
-72 experts (the bf16 op has 2 * E). Every launch of a layer graph converts each input to a backend tensor
-and evaluates the dynamo guards of the modules the inputs were read from. With the stage 2 kernels the
-device needs 19.6 ms for a decode step of batch 32 but the host 23.7 ms, more than half of it in exactly
-these two places, so the device waits about 4 ms per step for the host.
+"""Granite 4.0-H, FP8: the MoE op of an INC-converted model with few graph inputs.
 
 VLLM_GRANITE_FP8_MOE_STACKED selects what replaces the patched op after the conversion:
-  1       the fp8 weights of a layer are two stacked tensors, unbound per expert inside the graph (the same
-          bytes in the same order: numerically neutral). The scales stay as INC made them.
-  shared  additionally every scale list is one tensor repeated E times, a single graph input. This needs
-          the scales of a kind to be equal within a layer (quant/unify_scales.py makes such a scale file);
-          a layer whose scales differ keeps its per-expert list and is reported.
-The scale tensors themselves are not touched: with runtime scale patching (the vllm-gaudi default) they are
+  1       the fp8 weights of a layer are two stacked tensors, unbound per expert inside the graph.
+The scale tensors themselves are not touched: with runtime scale patching they are
 CPU tensors that the bridge patches into the recipe at launch, and all layers keep sharing their recipes.
 """
-import math
-import os
 
-import torch
-
-from vllm_gaudi.extension.logger import logger as init_logger
-
-logger = init_logger()
-
-MODE = os.environ.get("VLLM_GRANITE_FP8_MOE_STACKED", "0").lower()
-ENABLED = MODE in ("1", "true", "shared")
-SHARED_SCALES = MODE == "shared"
-# Stage 5 diagnostic, never part of a candidate (VLLM_GRANITE_HOST_PROBE=nomoe): in decode-sized batches the
-# op returns zeros instead of running the experts. The model output is then meaningless, but the host does
-# the same work per decode step (the same graphs, minus six inputs per layer) while the device needs about
-# 8 ms instead of 17: the ITL of such a server is the host limit of the step, measured directly.
-HOST_PROBE = os.environ.get("VLLM_GRANITE_HOST_PROBE", "").lower()
-_HOST_PROBE_MAX_ROWS = 64
-# Stage 5 (VLLM_GRANITE_MOE_TAIL_TABLE=<json>, {"first_unused": [X per decoder layer], "tokens": 32}): the first
-# chunk of the op that is expected to stay empty in a decode batch of that many tokens, per layer (0 = no hint).
-# The graph compiler schedules the chunks from there on so that the empty ones are dropped instead of run as
-# null GEMMs (about 1 us each); a chunk past X that does get tokens costs about 7 us more than before. The
-# number of experts hit is a property of the layer (layers 0-8 hit 60-68 of 72 in the benchmark, the others
-# 46-56), so one threshold for all layers is a compromise. The hint travels as the total_experts argument of the
-# op: nothing but the heuristic of the graph compiler reads it (moe_metadata_db.cpp, chunks <= local experts:
-# X = u + ceil(0.1 * u), u = ceil(tokens * top_k * local_experts / total_experts)), and being a node parameter
-# it gives the layers with different hints recipes of their own. The output of the op does not depend on it.
-_TAIL_TABLE_FILE = os.environ.get("VLLM_GRANITE_MOE_TAIL_TABLE", "")
-_TAIL_TABLE = None
-if _TAIL_TABLE_FILE:
-    import json
-    with open(_TAIL_TABLE_FILE) as _f:
-        _TAIL_TABLE = json.load(_f)
-# Custom ops work, H1 (VLLM_G4C_MOE_DENSE=1): in decode-sized batches (VLLM_G4C_MOE_DENSE_MIN_T <= rows <= 64) the
-# experts run without the op, as two batched fp8 GEMMs over all experts on the stacked weights, every token through
-# every expert. A decode batch fits into one expert slot of the op anyway, and a static graph cannot skip the
-# experts that get no token; the routed rows are the same GEMM rows as in the op (one weight scale per kind in the
-# layer), the others are dropped by the weighted sum. Graph: w12 GEMM [E] x [T, H] . [H, 2I] (A broadcast), silu(gate)
-# * up cast to fp8 with the intermediate scale, w3 GEMM [E] x [T, I] . [I, H], weighted sum of the routed rows in
-# the order of the routes. Without the op the graph compiler schedules plain GEMMs (no chunk interleave, no
-# multiplexer of 72 scale tensors), and the routing is off the critical path (only the weighted sum needs it).
-# The weighted sum (VLLM_G4C_MOE_DENSE_WSUM): "stock" = custom_op::cop_moe_wsum, the stock kernel of the op
-# (weighted_sum_reduction) with chunk = expert and row = token (cop_ops of VLLM_MAMBA_SSM_KERNEL_LIB); "torch" =
-# gather and float32 sum (bit-identical as well, but slow). Needs equal scales per kind in a layer (quant/qu) and
-# power-of-two intermediate scales; a layer without them keeps the op.
 DENSE = os.environ.get("VLLM_G4C_MOE_DENSE", "0") == "1"
 DENSE_MIN_T = int(os.environ.get("VLLM_G4C_MOE_DENSE_MIN_T", "16"))
 DENSE_MAX_T = 64
 DENSE_WSUM = os.environ.get("VLLM_G4C_MOE_DENSE_WSUM", "stock")
-# VLLM_G4C_MOE_DENSE_ORDER=router_first: the expert GEMMs take the quantized hidden states through
-# custom_op::cop_copy_dep (a bit-exact copy with the routing table as an input it does not read). Without it the graph
-# compiler queues the router GEMM and the top-k kernel after the expert GEMMs, and they delay the weighted sum at the
-# end of the layer (profile cop_h1_3_dec: about 30 us per layer from the end of the w3 GEMM to the end of the layer).
-# VLLM_G4C_MOE_DENSE_ORDER=gate_first: the dependency is the router logits instead (custom_op::cop_copy_dep_bf; the
-# logits come from apply_monolithic as dense_dep): the expert GEMMs wait for the router GEMM only and the top-k kernel
-# runs on the TPC beside them (router_first put router GEMM, top-k and the copy, about 20 us, before the experts).
+# VLLM_G4C_MOE_DENSE_ORDER=gate_first: the dependency is the router logits instead (custom_op::cop_copy_dep_bf).
 DENSE_ORDER = os.environ.get("VLLM_G4C_MOE_DENSE_ORDER", "")
 # PT_HPU_GRANITE_MOE_ROUTE_T (POC layer) makes the top-k kernel write the expert ids in transposed order for the
 # op's router; the dense path reads them in order, so the two do not go together in the same batch sizes.
-_ROUTE_T = int(os.environ.get("PT_HPU_GRANITE_MOE_ROUTE_T", "0") or 0)
+
 
 
 def _total_experts_hint(first_unused: int, tokens: int, top_k: int, local_experts: int) -> tuple[int, int]:
@@ -108,7 +46,7 @@ def _scalar(t) -> float:
 class StackedFp8MoE(torch.nn.Module):
     """Drop-in replacement of INC's PatchedVllmMixtureOfExpertsOp (static scales, no bias, one slice)."""
 
-    def __init__(self, op: torch.nn.Module, shared_scales: bool):
+    def __init__(self, op: torch.nn.Module):
         super().__init__()
         n = op.experts_used
         w12 = [op.w13_list[i].weight.data for i in range(n)]
@@ -138,17 +76,11 @@ class StackedFp8MoE(torch.nn.Module):
         # Per kind either the per-expert list, or (shared) one tensor that forward() repeats: the repeated
         # tensor is a single graph input, and the list of one tensor n times is built while tracing.
         self._scale_lists = {}
-        self._scale_shared = {}
-        self.non_uniform = []
+        
+        
         for kind, scales in lists.items():
-            values = {_scalar(s) for s in scales}
-            if shared_scales and len(values) == 1:
-                self._scale_shared[kind] = scales[0]
-            else:
-                self._scale_lists[kind] = scales
-                if shared_scales:
-                    self.non_uniform.append(f"{kind}: {len(values)} values {min(values):g}..{max(values):g}")
-        self.graph_inputs = 3 + len(self._scale_shared) + sum(len(v) for v in self._scale_lists.values())
+            self._scale_lists[kind] = scales
+        self.graph_inputs = sum(len(v) for v in self._scale_lists.values())
         # Stage 5: hint of the first unused chunk for decode batches of tail_tokens rows (set by install()).
         self.tail_tokens = 0
         self.tail_total_experts = 0
@@ -192,8 +124,7 @@ class StackedFp8MoE(torch.nn.Module):
         T = hidden_states.shape[0]
         x = self._dispatch(self.quant_input(hidden_states))
         ids32 = expert_routing_table.to(torch.int32)
-        if DENSE_ORDER == "router_first":
-            x = torch.ops.custom_op.cop_copy_dep(x, ids32)
+        
         elif DENSE_ORDER == "gate_first" and dense_dep is not None:
             x = torch.ops.custom_op.cop_copy_dep_bf(x, dense_dep)
         dt = hidden_states.dtype
@@ -204,10 +135,7 @@ class StackedFp8MoE(torch.nn.Module):
         y = torch.ops.hpu.fp8_gemm_v2(a8, False, self.w3, False, None, dt, self.d_mid, self.d_w3, None, False)
         k = expert_routing_table.shape[1]
         rows = self.d_rows[:T, :k]
-        if DENSE_WSUM == "stock":
-            return torch.ops.custom_op.cop_moe_wsum(y, router_weights, ids32, rows)
-        sel = y[expert_routing_table, rows.to(torch.int64)]
-        return (sel.float() * router_weights.float().unsqueeze(-1)).sum(1).to(dt)
+        return torch.ops.custom_op.cop_moe_wsum(y, router_weights, ids32, rows)
 
     def _scales(self, kind: str):
         shared = self._scale_shared.get(kind)
@@ -215,8 +143,7 @@ class StackedFp8MoE(torch.nn.Module):
 
     def forward(self, hidden_states, expert_routing_table, router_weights, permuted_weights=True, activation="silu",
                 dense_dep=None):
-        if HOST_PROBE == "nomoe" and hidden_states.shape[0] <= _HOST_PROBE_MAX_ROWS:
-            return torch.zeros_like(hidden_states)
+        
         if self.dense and DENSE_MIN_T <= hidden_states.shape[0] <= DENSE_MAX_T:
             return self._dense(hidden_states, expert_routing_table, router_weights, dense_dep)
         qinput = self._dispatch(self.quant_input(hidden_states))
@@ -267,7 +194,7 @@ def install(model: torch.nn.Module) -> int:
         if why:
             skipped[why] = skipped.get(why, 0) + 1
             continue
-        new = StackedFp8MoE(op, SHARED_SCALES)
+        new = StackedFp8MoE(op)
         parent.moe_op = new
         if _TAIL_TABLE is not None:
             table, tokens = _TAIL_TABLE["first_unused"], int(_TAIL_TABLE.get("tokens", 32))
