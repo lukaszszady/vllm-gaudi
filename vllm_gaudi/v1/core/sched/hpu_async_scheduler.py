@@ -75,13 +75,6 @@ class HPUAsyncScheduler(AsyncScheduler):
                     and request.num_cached_tokens < request.num_external_computed_tokens):
                 request.num_cached_tokens = request.num_computed_tokens
         return output
-
-    def _update_requests_with_invalid_blocks(
-        self,
-        requests: Iterable[Request],
-        invalid_block_ids: set[int],
-        num_scheduled_tokens: dict[str, int],
-        evict_blocks: bool = True,
     ) -> tuple[set[str], int, set[int]]:
         """HPU override: clamp num_external_computed_tokens to 0 instead of
         allowing it to go negative when OOM-invalidated blocks span both
