@@ -1573,7 +1573,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # the inflated profiling value (which equals max_model_len).
         self._original_max_num_seqs = self.scheduler_config.max_num_seqs
         if prompt_profile_cfg or decode_profile_cfg:
-            self.scheduler_config.max_num_seqs = self.max_model_len
+            # Fix host OOM: use required batch size instead of max_model_len
+            req_bs = max([c[0] for c in [prompt_profile_cfg, decode_profile_cfg] if c], default=0)
+            self.scheduler_config.max_num_seqs = max(self.scheduler_config.max_num_seqs, req_bs)
             if prompt_profile_cfg:
                 self.scheduler_config.max_num_batched_tokens = prompt_profile_cfg[0] * prompt_profile_cfg[1]
         self.max_num_tokens = scheduler_config.max_num_batched_tokens
