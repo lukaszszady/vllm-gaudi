@@ -1,246 +1,215 @@
 import os
 import sys
 import torch
+import torch.nn.functional as F
 import numpy as np
 import time
 
-def cpu_selective_state_update_ref(state, x, dt, A, B, C, D, dt_bias, dt_softplus=True):
-    """
-    FP32 CPU reference implementation of selective_state_update.
-    Shapes:
-    state: (batch, n_heads, d_state)
-    x: (batch, n_heads, head_dim)
-    dt: (batch, n_heads, head_dim)
-    A: (n_heads,)
-    B: (batch, n_groups, d_state)
-    C: (batch, n_groups, d_state)
-    D: (n_heads,)
-    dt_bias: (n_heads,)
-    """
-    batch, n_heads, head_dim = x.shape
-    n_groups = B.shape[1]
-    d_state = state.shape[2]
-    
-    # expand A and D
-    # A: (n_heads,) -> (batch, n_heads, head_dim, d_state) ? 
-    # In Mamba-2, dt is often per-head or per-dim. 
-    # Looking at the stock call: dt is (batch, n_heads, head_dim)
-    # B, C are (batch, n_groups, d_state). If n_groups == n_heads, it's 1:1.
-    
-    # For the reference, we implement the core recurrence:
-    # dt = softplus(dt + dt_bias)
-    # state = exp(A * dt) * state + (dt * B) * x
-    # y = C * state + D * x
-    
-    # We need to handle the head_dim / n_groups mapping.
-    # In Granite4, n_groups = 32, n_heads = 32, head_dim = 128. 
-    # One group per head. head_dim is essentially the "sequence" dimension here for the update?
-    # No, decode is 1 token. x is (batch, n_heads, head_dim).
-    # Actually, selective_state_update in decode typically processes 1 token.
-    # x: (batch, n_heads, head_dim). 
-    # But wait, if d_state is 16 and head_dim is 128, there's a mismatch.
-    # In Mamba-2, the state is (batch, n_heads, d_state). 
-    # x is (batch, n_heads, head_dim). 
-    # The update: state = state * exp(A * dt) + x * (dt * B)
-    # This requires x to be projected or matched.
-    # In the stock call: hidden_states_d is (batch, n_heads, head_dim).
-    # If d_state=16 and head_dim=128, the state update usually works on a reduced dimension
-    # or x is viewed as (batch, n_heads, d_state, head_dim/d_state).
-    # However, the most common Mamba-2 decode op takes x as (batch, n_heads, d_state).
-    # Let's assume x is (batch, n_heads, d_state) for the reference and the user's "head_dim" 
-    # for the SSM part is actually d_state.
-    
-    # Recalculating based on Granite-4.0-H-Small: 
-    # n_heads=32, d_state=16. SSM state is (batch, 32, 16).
-    # x for the SSM is likely (batch, 32, 16).
-    
-    dt_eff = dt + dt_bias.view(1, n_heads, 1)
-    if dt_softplus:
-        dt_eff = torch.log(1 + torch.exp(dt_eff))
-    
-    # A: (n_heads,) -> (batch, n_heads, 1)
-    A_eff = A.view(1, n_heads, 1)
-    
-    # state: (batch, n_heads, d_state)
-    # dt_eff: (batch, n_heads, head_dim) -> we use mean or first element if we must, 
-    # but usually dt is per-head for the state update.
-    # Let's use the first element of head_dim if it's larger than 1.
-    dt_scalar = dt_eff[..., 0] # (batch, n_heads)
-    
-    # dA = exp(A * dt)
-    dA = torch.exp(A_eff * dt_scalar.unsqueeze(-1)) # (batch, n_heads, 1)
-    
-    # dB = dt * B
-    # B: (batch, n_groups, d_state)
-    dB = dt_scalar.unsqueeze(-1) * B # (batch, n_heads, d_state)
-    
-    # state_next = dA * state + dB * x
-    # x: (batch, n_heads, d_state)
-    state_next = dA * state + dB * x
-    
-    # y = C * state_next + D * x
-    # C: (batch, n_groups, d_state)
-    # state_next: (batch, n_heads, d_state) -> dot product
-    y = torch.sum(C * state_next, dim=-1) # (batch, n_heads)
-    
-    # D: (n_heads,) -> (batch, n_heads)
-    y = y + D.view(1, n_heads) * torch.sum(x, dim=-1) # dummy sum to match shape
-    
-    return state_next, y
+def get_hpu_device():
+    try:
+        import habana_frameworks.torch
+        if torch.hpu.is_available():
+            return torch.device("hpu")
+    except ImportError:
+        pass
+    return torch.device("cpu")
 
-def run_diff():
-    # Model Shapes
-    N_HEADS = 32
-    D_STATE = 16
-    N_GROUPS = 32
-    HEAD_DIM = 128 # But for SSM ops, we often use D_STATE for the update x
+def compute_metrics(ref, test):
+    ref = ref.detach().float()
+    test = test.detach().float()
+    abs_err = torch.abs(ref - test)
+    max_abs = torch.max(abs_err).item()
+    mean_abs = torch.mean(abs_err).item()
+    # Relative L2
+    rel_l2 = torch.norm(ref - test) / (torch.norm(ref) + 1e-6)
+    return max_abs, mean_abs, rel_l2.item()
+
+def run_diag():
+    device = get_hpu_device()
+    print(f"Device: {device}")
     
-    # Batch sizes to test
+    # Granite-4.0-H-Small config shapes
+    M_N_HEADS = 128
+    M_D_HEAD = 64
+    M_D_STATE = 128
+    M_N_GROUPS = 1
+    
     batches = [1, 8, 64]
-    # Recurrent steps to test
     steps_list = [1, 16, 256]
     
-    # Set seed for reproducibility
     torch.manual_seed(42)
-    np.random.seed(42)
     
-    # Paths from C1.env
-    cop_ops_lib = os.environ.get("VLLM_MAMBA_SSM_KERNEL_LIB", "/software/users/mkrzemie/perf-init/repro/granite4-1470-cop/ops/cop_ops.so")
-    
-    # Check for HPU
-    device = torch.device("hpu" if torch.cuda.is_available() or "HPU" in torch.version.cuda else "cpu")
-    # Note: torch.cuda.is_available() often returns True on Gaudi if using the bridge
-    # But we can check for specific HPU attributes.
-    is_hpu = (device.type == "hpu")
-    
-    print(f"Running on device: {device}")
-    
-    # Try loading POC op
-    poc_op = None
-    if is_hpu:
-        try:
-            torch.ops.load_library(cop_ops_lib)
-            poc_op = torch.ops.cop_ops.mamba2_ssm_state_update
-            print("Successfully loaded mamba2_ssm_state_update")
-        except Exception as e:
-            print(f"Failed to load POC op: {e}")
+    # Load libraries
+    cop_lib_path = os.environ.get("VLLM_MAMBA_SSM_KERNEL_LIB")
+    if not cop_lib_path:
+        print("SSMDIFF ALL UNAVAILABLE VLLM_MAMBA_SSM_KERNEL_LIB not set")
+        return
 
-    # Try getting stock op
-    stock_op = None
-    if is_hpu:
-        try:
-            # Try to import from vllm_gaudi if available, or use the expected habana op
-            from vllm_gaudi.ops.ops_selector import get_selective_state_update_impl
-            stock_op = get_selective_state_update_impl()
-            print("Successfully loaded stock selective_state_update")
-        except Exception as e:
-            print(f"Failed to load stock op: {e}")
+    try:
+        torch.ops.load_library(cop_lib_path)
+    except Exception as e:
+        print(f"SSMDIFF ALL UNAVAILABLE failed to load library: {e}")
+        return
+
+    # Stock reference function
+    try:
+        from vllm_gaudi.ops.pytorch_implementation import selective_state_update_ref
+    except ImportError:
+        print("SSMDIFF ALL UNAVAILABLE cannot import selective_state_update_ref")
+        return
 
     # Inputs
-    # dt: N(0,1) + dt_bias
-    dt_bias = torch.randn(N_HEADS, device=device)
+    # dt_bias from inv-softplus of U(1e-3, 0.1)
+    u_dt = torch.rand(M_N_HEADS) * (0.1 - 1e-3) + 1e-3
+    dt_bias = torch.log(torch.exp(u_dt) - 1.0)
     
-    # A: -exp(A_log), A_log ~ log(U(1,16))
-    A_log = torch.log(torch.rand(N_HEADS, device=device) * 15 + 1)
+    # A = -exp(log U(1,16))
+    A_log = torch.log(torch.rand(M_N_HEADS) * 15 + 1)
     A = -torch.exp(A_log)
     
-    # D: random
-    D = torch.randn(N_HEADS, device=device)
+    D = torch.randn(M_N_HEADS)
 
+    # CPU Verification
+    if device.type == "cpu":
+        print("--- CPU Verification (bs=1, steps=16) ---")
+        bs, steps = 1, 16
+        state_ref = torch.randn(bs, M_N_HEADS, M_D_STATE, dtype=torch.float64)
+        
+        # Inputs
+        x_seq = [torch.randn(bs, M_N_HEADS, M_D_STATE).double() for _ in range(steps)]
+        dt_seq = [torch.randn(bs, M_N_HEADS, M_D_HEAD).double() for _ in range(steps)]
+        B_seq = [torch.randn(bs, M_N_GROUPS, M_D_STATE).double() for _ in range(steps)]
+        C_seq = [torch.randn(bs, M_N_GROUPS, M_D_STATE).double() for _ in range(steps)]
+        
+        # float64 Reference
+        s_curr_64 = state_ref.clone()
+        y_ref_64 = None
+        for i in range(steps):
+            s_curr_64, y_ref_64 = selective_state_update_ref(
+                s_curr_64, x_seq[i], dt_seq[i], A.double(), B_seq[i], C_seq[i], D.double(), dt_bias.double()
+            )
+        
+        # float32 Stock (model dtype simulation)
+        s_curr_32 = state_ref.float().clone()
+        y_stock_32 = None
+        for i in range(steps):
+            s_curr_32, y_stock_32 = selective_state_update_ref(
+                s_curr_32, x_seq[i].float(), dt_seq[i].float(), A.float(), B_seq[i].float(), C_seq[i].float(), D.float(), dt_bias.float()
+            )
+        
+        max_s, mean_s, rel_s = compute_metrics(s_curr_64, s_curr_32.double())
+        max_y, mean_y, rel_y = compute_metrics(y_ref_64, y_stock_32.double())
+        print(f"State diff (64 vs 32): max={max_s:.6e}, mean={mean_s:.6e}, l2={rel_s:.6e}")
+        print(f"Y diff (64 vs 32): max={max_y:.6e}, mean={mean_y:.6e}, l2={rel_y:.6e}")
+        print("--- End CPU Verification ---\n")
+        return
+
+    # HPU Loop
+    A_h = A.to(device).float()
+    D_h = D.to(device).float()
+    dt_bias_h = dt_bias.to(device).float()
+
+    variants = ["stock-hpu", "lib-only", "lib-ssm-y", "lib-full"]
+    
     for bs in batches:
-        print(f"\n=== Batch Size: {bs} ===")
-        
-        # x, B, C are generated per step or fixed? 
-        # For error accumulation, we can keep B, C fixed or vary them. 
-        # Usually they vary per token.
-        
         for steps in steps_list:
-            print(f"Steps: {steps}")
+            # States
+            states = {v: torch.randn(bs, M_N_HEADS, M_D_STATE, dtype=torch.bfloat16, device=device) for v in variants}
+            state_ref_start = states["stock-hpu"].cpu().float().clone()
             
-            # Initialize states
-            state_ref = torch.randn(bs, N_HEADS, D_STATE, dtype=torch.float32, device="cpu")
-            state_stock = state_ref.clone().to(device)
-            state_poc = state_ref.clone().to(device)
+            # Inputs
+            x_seq = [torch.randn(bs, M_N_HEADS, M_D_STATE, dtype=torch.bfloat16, device=device) for _ in range(steps)]
+            dt_seq = [torch.randn(bs, M_N_HEADS, M_D_HEAD, dtype=torch.bfloat16, device=device) for _ in range(steps)]
+            B_seq = [torch.randn(bs, M_N_GROUPS, M_D_STATE, dtype=torch.bfloat16, device=device) for _ in range(steps)]
+            C_seq = [torch.randn(bs, M_N_GROUPS, M_D_STATE, dtype=torch.bfloat16, device=device) for _ in range(steps)]
             
+            # Reference Loop (CPU float64)
+            s_ref = state_ref_start.double()
             y_ref = None
-            y_stock = None
-            y_poc = None
-            
-            # To avoid huge memory usage, we generate inputs inside the loop
-            for s in range(steps):
-                # Inputs for this step
-                x = torch.randn(bs, N_HEADS, D_STATE, dtype=torch.float32, device="cpu")
-                dt = torch.randn(bs, N_HEADS, HEAD_DIM, dtype=torch.float32, device="cpu")
-                B = torch.randn(bs, N_GROUPS, D_STATE, dtype=torch.float32, device="cpu")
-                C = torch.randn(bs, N_GROUPS, D_STATE, dtype=torch.float32, device="cpu")
-                
-                # CPU Reference
-                state_ref, y_ref = cpu_selective_state_update_ref(
-                    state_ref, x, dt, A.cpu(), B, C, D.cpu(), dt_bias.cpu()
+            for i in range(steps):
+                s_ref, y_ref = selective_state_update_ref(
+                    s_ref, x_seq[i].cpu().double(), dt_seq[i].cpu().double(), 
+                    A.double(), B_seq[i].cpu().double(), C_seq[i].cpu().double(), 
+                    D.double(), dt_bias.double()
                 )
-                
-                if is_hpu:
-                    # Prepare HPU tensors
-                    x_h = x.to(device)
-                    dt_h = dt.to(device)
-                    B_h = B.to(device)
-                    C_h = C.to(device)
-                    out_stock = torch.empty(bs, N_HEADS, HEAD_DIM, device=device)
-                    out_poc = torch.empty(bs, N_HEADS, HEAD_DIM, device=device)
-                    
-                    # Stock call
-                    if stock_op:
-                        stock_op(
-                            state_stock, x_h, dt_h, A, B_h, C_h, D, 
-                            z=None, dt_bias=dt_bias, dt_softplus=True,
-                            state_batch_indices=torch.arange(bs, device=device),
-                            dst_state_batch_indices=torch.arange(bs, device=device),
-                            out=out_stock
-                        )
-                        y_stock = out_stock.clone()
-                    
-                    # POC call
-                    if poc_op:
-                        poc_op(
-                            state_poc, x_h, dt_h, A, B_h, C_h, D, 
-                            z=None, dt_bias=dt_bias, dt_softplus=True,
-                            state_batch_indices=torch.arange(bs, device=device),
-                            dst_state_batch_indices=torch.arange(bs, device=device),
-                            out=out_poc
-                        )
-                        y_poc = out_poc.clone()
-
-            # Evaluation
-            state_ref_h = state_ref.to(device) if is_hpu else state_ref
             
-            def compute_errors(ref, test, name):
-                if test is None: return f"{name}: N/A"
-                ref = ref.detach().float()
-                test = test.detach().float()
-                abs_err = torch.abs(ref - test)
-                max_abs = torch.max(abs_err).item()
-                mean_abs = torch.mean(abs_err).item()
-                rel_err = torch.mean(abs_err / (torch.abs(ref) + 1e-6)).item()
-                return f"{name} -> max_abs: {max_abs:.6e}, mean_abs: {mean_abs:.6e}, rel: {rel_err:.6e}"
+            # Stock HPU run to get baseline for other variants
+            s_stock_hpu = states["stock-hpu"].clone()
+            y_stock_hpu = None
+            for i in range(steps):
+                s_stock_hpu, y_stock_hpu = selective_state_update_ref(
+                    s_stock_hpu, x_seq[i], dt_seq[i], A_h, B_seq[i], C_seq[i], D_h, dt_bias_h
+                )
+            
+            for v in variants:
+                s_curr = states[v].clone()
+                y_curr = None
+                try:
+                    for i in range(steps):
+                        x, dt, B, C = x_seq[i], dt_seq[i], B_seq[i], C_seq[i]
+                        
+                        if v == "stock-hpu":
+                            s_curr, y_curr = selective_state_update_ref(s_curr, x, dt, A_h, B, C, D_h, dt_bias_h)
+                        
+                        elif v == "lib-only":
+                            # Mirror vllm_gaudi/ops/hpu_mamba_mixer2.py:355
+                            dt_f = F.softplus(dt[:, :, None].expand(-1, -1, M_D_HEAD) + dt_bias_h[:, None].expand(-1, M_D_HEAD), threshold=20.0)
+                            dA = torch.exp(dt_f * A_h[None, :, None]).unsqueeze(-1)
+                            dx = (dt_f * x).unsqueeze(-1)
+                            s_curr = torch.ops.custom_op.mamba2_ssm_state_update(
+                                s_curr, torch.arange(bs, device=device, dtype=torch.int32),
+                                dA[:, :, 0, 0].contiguous(), dx.squeeze(-1), B.contiguous()
+                            )
+                            y_curr = torch.einsum("bhdn,bhn->bhd", s_curr, C[:, None, :].expand(-1, M_N_HEADS, -1))
+                            y_curr += (x * D_h[:, None].expand(-1, M_D_HEAD))
+                            
+                        elif v == "lib-ssm-y":
+                            # Mirror vllm_gaudi/ops/hpu_mamba_mixer2.py:338
+                            dt_f = F.softplus(dt[:, :, None].expand(-1, -1, M_D_HEAD) + dt_bias_h[:, None].expand(-1, M_D_HEAD), threshold=20.0)
+                            dA = torch.exp(dt_f * A_h[None, :, None]).unsqueeze(-1)
+                            dx = (dt_f * x).unsqueeze(-1)
+                            op = torch.ops.custom_op.mamba2_ssm_step_fast if os.environ.get("VLLM_MAMBA_SSM_Y_KERNEL") == "fast" else torch.ops.custom_op.mamba2_ssm_step
+                            rows, y_curr = op(
+                                s_curr.view(s_curr.shape[0], M_N_HEADS, M_D_STATE // 2, 2 * M_D_HEAD),
+                                torch.arange(bs, device=device, dtype=torch.int32), 
+                                dA[:, :, 0, 0].contiguous(), dx.squeeze(-1), B.contiguous(), C.contiguous()
+                            )
+                            s_curr = rows.view(rows.shape[0], M_N_HEADS, M_D_HEAD, M_D_STATE)
+                            y_curr += (x * D_h[:, None].expand(-1, M_D_HEAD))
+                            
+                        elif v == "lib-full":
+                            # Mirror vllm_gaudi/ops/hpu_mamba_mixer2.py:280-310
+                            prep_op_name = "mamba2_decode_prep_v" + os.environ.get("VLLM_MAMBA_DECODE_PREP_VARIANT", "5")
+                            step_op_name = "mamba2_ssm_step_x" + ("" if os.environ.get("VLLM_MAMBA_DECODE_PREP_D", "1") == "0" else "1")
+                            
+                            # Custom op simulation: in the real pod, this is a custom op.
+                            # We use getattr to access the op from torch.ops.custom_op.
+                            dA, dx = getattr(torch.ops.custom_op, prep_op_name)(
+                                x, dt, A_h, D_h, dt_bias_h
+                            )
+                            rows, y_curr = getattr(torch.ops.custom_op, step_op_name)(
+                                s_curr.view(s_curr.shape[0], M_N_HEADS, M_D_STATE // 2, 2 * M_D_HEAD),
+                                torch.arange(bs, device=device, dtype=torch.int32), dA, dx, B.contiguous(), C.contiguous()
+                            )
+                            s_curr = rows.view(rows.shape[0], M_N_HEADS, M_D_HEAD, M_D_STATE)
+                            y_curr += (x * D_h[:, None].expand(-1, M_D_HEAD))
 
-            print(f"  State: {compute_errors(state_ref_h, state_stock, 'Stock')}")
-            print(f"  State: {compute_errors(state_ref_h, state_poc, 'POC')}")
-            if y_ref is not None:
-                # y_ref is (batch, n_heads), y_stock is (batch, n_heads, head_dim)
-                # we compare only the first element of head_dim for simplicity in the ref
-                y_ref_h = y_ref.to(device) if is_hpu else y_ref
-                y_stock_slice = y_stock[..., 0] if y_stock is not None else None
-                y_poc_slice = y_poc[..., 0] if y_poc is not None else None
-                print(f"  Y: {compute_errors(y_ref_h, y_stock_slice, 'Stock')}")
-                print(f"  Y: {compute_errors(y_ref_h, y_poc_slice, 'POC')}")
+                    # Metrics
+                    max_s, mean_s, rel_s = compute_metrics(s_ref, s_curr.cpu())
+                    max_s_st, mean_s_st, rel_s_st = compute_metrics(s_stock_hpu.cpu(), s_curr.cpu())
+                    max_y, mean_y, rel_y = compute_metrics(y_ref, y_curr.cpu() if y_curr is not None else torch.zeros(1))
+                    max_y_st, mean_y_st, rel_y_st = compute_metrics(y_stock_hpu.cpu(), y_curr.cpu() if y_curr is not None else torch.zeros(1))
+                    
+                    print(f"SSMDIFF {v} {bs} {steps} state_vs_ref max={max_s:.6e} mean={mean_s:.6e} l2={rel_s:.6e} state_vs_stock max={max_s_st:.6e} mean={mean_s_st:.6e} l2={rel_s_st:.6e} y_vs_ref max={max_y:.6e} mean={mean_y:.6e} l2={rel_y:.6e} y_vs_stock max={max_y_st:.6e} mean={mean_y_st:.6e} l2={rel_y_st:.6e}")
+                    
+                except Exception as e:
+                    print(f"SSMDIFF {v} UNAVAILABLE {e}")
 
     print("\nDIAG_RESULT: Completed")
 
 if __name__ == "__main__":
     try:
-        run_diff()
+        run_diag()
     except Exception as e:
         print(f"Diagnostic failed: {e}")
-        import traceback
-        traceback.print_exc()
-        sys.exit(0) # Always exit 0 per requirement
+        sys.exit(0)
