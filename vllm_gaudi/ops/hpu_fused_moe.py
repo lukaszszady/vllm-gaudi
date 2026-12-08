@@ -526,8 +526,7 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 limit=self.swiglu_limit,
             )
         else:
-            # Granite4 custom ops work (VLLM_G4C_MOE_DENSE_ORDER=gate_first): the dense experts take the router logits
-            # as a dependency, see granite_fp8_moe.py
+            # The dense FP8 MoE path takes the router logits as a dependency (see granite_fp8_moe.py).
             dense_dep = ({"dense_dep": router_logits} if getattr(layer.moe_op, "dense_wants_logits", False)
                          and router_logits.dim() == 2 and router_logits.dtype == torch.bfloat16 else {})
             output = layer.moe_op(

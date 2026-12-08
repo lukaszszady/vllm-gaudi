@@ -15,9 +15,7 @@ import torch
 from .pytorch_implementation import (new_chunk_cumsum, new_chunk_scan, new_chunk_state, new_ssd_bmm,
                                      new_ssd_state_passing)
 
-# Granite 4.0-H POC (VLLM_GRANITE_PREFILL_FAST=1 or "scan"): with one B/C group the per-head copies of
-# B (nchunks, chunk, nheads, dstate) and of C^T B (nchunks, nheads, chunk, chunk) are not materialized; the element-wise kernels that consume them broadcast the
-# single group over the heads. Same values, same operations per element.
+# With one B/C group, broadcast it over the heads instead of materializing per-head copies of B and C^T B.
 BROADCAST_GROUPS = os.environ.get("VLLM_GRANITE_PREFILL_FAST", "0") in ("1", "scan")
 
 

@@ -7,7 +7,7 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.request import Request, RequestStatus
 
 
-# Granite 4.0-H POC: never give a prompt a partial prefill chunk when the rest of it fits into one step.
+# Never give a prompt a partial prefill chunk when the rest of it fits into one step.
 _WHOLE_PROMPT_PREFILL = os.environ.get("VLLM_WHOLE_PROMPT_PREFILL", "0") == "1"
 
 

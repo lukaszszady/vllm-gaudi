@@ -4396,7 +4396,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # preempted (and again when it resumes, for schedulers that do not report preemptions), otherwise
         # they stay counted as used until the request finishes and keep the used range (and with it the
         # contiguous PA bucket) larger than needed.
-        # Granite 4.0-H POC: behind VLLM_DEFRAG_HANDLE_PREEMPTION=1.
         if os.environ.get("VLLM_DEFRAG_HANDLE_PREEMPTION", "0") == "1":
             dropped = set(getattr(scheduler_output, "preempted_req_ids", None) or ())
             dropped.update(req_id for req_id in getattr(cached_reqs, "resumed_req_ids", ()) if req_id in cached)
@@ -5142,8 +5141,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     htorch.core.mark_step()
                 if not disable_mark_scales_as_const:
                     htcore.hpu_initialize(self.model, mark_only_scales_as_const=True)
-                # Granite 4.0-H POC, FP8 (VLLM_GRANITE_FP8_MOE_STACKED): MoE ops with a handful of graph
-                # inputs instead of 5 * E + 1, see granite_fp8_moe.py.
+                # Stack the FP8 MoE expert weights into a few graph inputs (VLLM_GRANITE_FP8_MOE_STACKED).
                 from vllm_gaudi.ops import granite_fp8_moe
                 if granite_fp8_moe.ENABLED and config.quantize and not is_fake_hpu():
                     granite_fp8_moe.install(self.model)
