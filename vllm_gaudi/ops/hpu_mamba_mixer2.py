@@ -141,7 +141,8 @@ def dense_state_mode() -> int:
 
 
 # custom_op::mamba2_ssm_state_update runs the mamba2_ssm_state_update_fwd_bf16 TPC kernel (see g4_custom_ops).
-_SSM_KERNEL = g4_custom_ops.has("mamba2_ssm_state_update")
+_SSM_STATE_KERNEL_MODE = os.environ.get("VLLM_MAMBA_SSM_STATE_KERNEL", "1")
+_SSM_KERNEL = g4_custom_ops.has("mamba2_ssm_state_update") and _SSM_STATE_KERNEL_MODE == "1"
 
 # Granite 4.0-H POC, stage 2 (VLLM_MAMBA_SSM_Y_KERNEL=1, or "fast"): the decode SSM step runs
 # custom_op::mamba2_ssm_step[_fast], which updates the state rows and contracts them with C in one pass
