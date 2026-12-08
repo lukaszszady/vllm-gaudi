@@ -38,7 +38,7 @@ from vllm_gaudi.extension.bucketing.common import HPUBucketingManager
 from vllm_gaudi.utils import is_fake_hpu
 from vllm_gaudi.v1.worker.host_headroom import host_identity, host_memory_headroom_bytes
 from vllm_gaudi.kimi_k3_gate import is_kimi_k3_vllm_config
-from vllm_gaudi.v1.worker.hpu_affinity import apply_affinity
+from vllm_gaudi.v1.worker.hpu_affinity import apply_affinity, bind_mode
 from vllm_gaudi.v1.worker.hpu_model_runner import (HPUModelRunner, _GDN_MAMBA_TYPES, _rebind_moe_expert_weights)
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
@@ -386,9 +386,9 @@ class HPUWorker(WorkerBase):
         # Set random seed.
         set_random_seed(self.model_config.seed)
         # The device is open now (the opened /dev/accel node identifies the card); threads created from here on
-        # inherit the mask and the ones that already exist are pinned explicitly.
-        # Kimi-K3 only; other models keep the upstream behaviour (no affinity handling).
-        if is_kimi_k3_vllm_config(self.vllm_config):
+        # inherit the mask and the ones that already exist are pinned explicitly. Kimi-K3 is the only model that
+        # gets it by default; every other model keeps the base behaviour unless VLLM_HPU_BIND_NUMA enables it.
+        if bind_mode() != "0" or is_kimi_k3_vllm_config(self.vllm_config):
             apply_affinity(self.rank, self.local_rank)
         with set_current_vllm_config(self.vllm_config):
             self.model_runner = HPUModelRunner(vllm_config=self.vllm_config, is_driver_worker=self.is_driver_worker)
