@@ -1722,10 +1722,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
     def _make_defragmenter(self) -> OnlineDefragmenter:
         """Defragmenter of the attention KV caches (contiguous paged attention).
 
-        In Mamba hybrids only the attention layers have token-addressed K/V caches. The state tensors of
-        the Mamba layers are indexed by blocks of other cache groups and must be neither swapped nor
-        counted: passing them made the swap graphs gather block_size state rows per block (the
-        warmup ran out of memory) and mixed block ids of different groups in the bookkeeping.
+        In Mamba hybrids only the attention layers have token-addressed K/V caches; the Mamba state
+        tensors are indexed by blocks of other cache groups, so they are neither swapped nor counted.
         """
         if self.num_mamba_like_layers > 0:
             # Attention layers hold (key, value, key scales, value scales); Mamba layers hold their
@@ -3312,7 +3310,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             merge_contents(dummy_prefill_input_batches[0], *dummy_prefill_input_batches[1:])
         return all_batches[0], dummy_prefill_input_batches[0] if dummy_prefill_input_batches else None
 
-
     def _create_decode_input_data(self,
                                   num_decodes,
                                   num_scheduled_tokens,
@@ -4802,60 +4799,65 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 lora_mask,
                 warmup_mode=warmup_mode)
             htorch.core.mark_step()
-            with self.profiler.record_event('internal', "sampler"):
-                ##### Sampling Start #####
-                spec_decode_metadata = decode_data.spec_decode_metadata
-                sampler_output, sampling_metadata = self._run_sampling(
-                    batch_changed, logits_device
-                    if spec_decode_metadata is None else logits_device[spec_decode_metadata.bonus_logits_indices],
-                    pd_info.decode_req_ids, logits_device.shape[0])
 
-                if spec_decode_metadata is None:
-                    decode_sampled_token_ids.append(sampler_output.sampled_token_ids.flatten())
-                    logprobs_segments.append((list(pd_info.decode_req_ids), sampler_output.logprobs_tensors))
-                else:
-                    # Handling spec decode sampling.
-                    sampler_output = self.rejection_sampler(
-                        spec_decode_metadata,
-                        None,  # draft_probs
-                        logits_device,
-                        sampling_metadata,
-                    )
-                    sampled_token_ids = sampler_output.sampled_token_ids
-                    decode_sampled_token_ids = \
-                        self.rejection_sampler.parse_output(
-                            sampled_token_ids,
-                            self.input_batch.vocab_size,
-                    )
-                    if isinstance(decode_sampled_token_ids, tuple):
-                        decode_sampled_token_ids, _ = decode_sampled_token_ids
-                    # Trim output in case of dummy padding
-                    decode_sampled_token_ids = decode_sampled_token_ids[:num_decodes]
-                    # convert decode_sampled_token_ids as list of tensor
-                    spec_decode_num_tokens = [len(v) for v in decode_sampled_token_ids]
-                    decode_sampled_token_ids = [
-                        torch.tensor(v, device="cpu").int() for v in decode_sampled_token_ids
-                    ]
-                    decode_sampled_token_ids_device = \
-                        sampled_token_ids.to("hpu", non_blocking=True)
+            if self.use_structured_output:
+                logits_decode.append(logits_device[:num_decodes])
                 decode_sampled_requests.extend(self.input_batch.req_ids[:num_decodes])
-                ##### Sampling End #####
+            else:
+                with self.profiler.record_event('internal', "sampler"):
+                    ##### Sampling Start #####
+                    spec_decode_metadata = decode_data.spec_decode_metadata
+                    sampler_output, sampling_metadata = self._run_sampling(
+                        batch_changed, logits_device
+                        if spec_decode_metadata is None else logits_device[spec_decode_metadata.bonus_logits_indices],
+                        pd_info.decode_req_ids, logits_device.shape[0])
 
-        if self.is_driver_worker and self.profiler.enabled:
-            # Stop recording 'execute_model' event
-            self.profiler.end()
-            event_end = self.profiler.get_timestamp_us()
-            counters = self.profiler_counter_helper.get_counter_dict(
-                cache_config=self.cache_config,
-                duration=event_end - self.event_start,
-                seq_len=self._seq_len(decode_data.attn_metadata),
-                ctx_blocks=self._num_blocks(decode_data.attn_metadata),
-                batch_size_padded= \
-                    decode_data.token_ids.size(0), # type: ignore
-                real_batch_size=decode_data.num_decodes,
-                prompt_batch_idx=None,
-                is_prompt=False)
-            self.profiler.record_counter(self.event_start, counters)
+                    if spec_decode_metadata is None:
+                        decode_sampled_token_ids.append(sampler_output.sampled_token_ids.flatten())
+                        logprobs_segments.append((list(pd_info.decode_req_ids), sampler_output.logprobs_tensors))
+                    else:
+                        # Handling spec decode sampling.
+                        sampler_output = self.rejection_sampler(
+                            spec_decode_metadata,
+                            None,  # draft_probs
+                            logits_device,
+                            sampling_metadata,
+                        )
+                        sampled_token_ids = sampler_output.sampled_token_ids
+                        decode_sampled_token_ids = \
+                            self.rejection_sampler.parse_output(
+                                sampled_token_ids,
+                                self.input_batch.vocab_size,
+                        )
+                        if isinstance(decode_sampled_token_ids, tuple):
+                            decode_sampled_token_ids, _ = decode_sampled_token_ids
+                        # Trim output in case of dummy padding
+                        decode_sampled_token_ids = decode_sampled_token_ids[:num_decodes]
+                        # convert decode_sampled_token_ids as list of tensor
+                        spec_decode_num_tokens = [len(v) for v in decode_sampled_token_ids]
+                        decode_sampled_token_ids = [
+                            torch.tensor(v, device="cpu").int() for v in decode_sampled_token_ids
+                        ]
+                        decode_sampled_token_ids_device = \
+                            sampled_token_ids.to("hpu", non_blocking=True)
+                    decode_sampled_requests.extend(self.input_batch.req_ids[:num_decodes])
+                    ##### Sampling End #####
+
+            if self.is_driver_worker and self.profiler.enabled:
+                # Stop recording 'execute_model' event
+                self.profiler.end()
+                event_end = self.profiler.get_timestamp_us()
+                counters = self.profiler_counter_helper.get_counter_dict(
+                    cache_config=self.cache_config,
+                    duration=event_end - self.event_start,
+                    seq_len=self._seq_len(decode_data.attn_metadata),
+                    ctx_blocks=self._num_blocks(decode_data.attn_metadata),
+                    batch_size_padded= \
+                        decode_data.token_ids.size(0), # type: ignore
+                    real_batch_size=decode_data.num_decodes,
+                    prompt_batch_idx=None,
+                    is_prompt=False)
+                self.profiler.record_counter(self.event_start, counters)
 
         elif dummy_decode_input_data_across_dp is not None:
             htorch.core.mark_step()
@@ -5251,7 +5253,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 self.sampler = self._compile(self.sampler, fullgraph=False)
             else:
                 self.model = self._compile(self.model)
-
 
     def _compile_methods(self):
         """

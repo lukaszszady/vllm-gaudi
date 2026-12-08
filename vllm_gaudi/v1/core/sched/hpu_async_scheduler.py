@@ -6,7 +6,6 @@ from functools import cached_property
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.request import Request, RequestStatus
 
-
 # Never give a prompt a partial prefill chunk when the rest of it fits into one step.
 _WHOLE_PROMPT_PREFILL = os.environ.get("VLLM_WHOLE_PROMPT_PREFILL", "0") == "1"
 
@@ -14,8 +13,7 @@ _WHOLE_PROMPT_PREFILL = os.environ.get("VLLM_WHOLE_PROMPT_PREFILL", "0") == "1"
 class HPUAsyncScheduler(AsyncScheduler):
 
     def _reserve_prefill_lookahead(self, request: Request, num_computed_tokens: int, num_new_tokens: int) -> int:
-        """HPU override (VLLM_WHOLE_PROMPT_PREFILL=1): keep prompts whole.
-        """
+        """HPU override (VLLM_WHOLE_PROMPT_PREFILL=1): keep prompts whole."""
         num_new_tokens = super()._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
         if _WHOLE_PROMPT_PREFILL and num_new_tokens > 0:
             remaining = request.num_tokens - num_computed_tokens

@@ -1,6 +1,6 @@
 """Granite 4.0-H custom TPC kernels exposed through the Habana user custom op API.
 
-VLLM_MAMBA_SSM_KERNEL_LIB; its kernels must be present in the libtpc_kernels.so on GC_KERNEL_PATH.
+The op library is named by VLLM_MAMBA_SSM_KERNEL_LIB; its kernels must be present in the libtpc_kernels.so on GC_KERNEL_PATH.
 Ops are reached as torch.ops.custom_op.<name>.
 """
 import os
@@ -27,5 +27,3 @@ def load() -> bool:
 
 def has(name: str) -> bool:
     return load() and hasattr(torch.ops.custom_op, name)
-
-
