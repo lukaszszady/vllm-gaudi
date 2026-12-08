@@ -16,8 +16,7 @@ from .pytorch_implementation import (new_chunk_cumsum, new_chunk_scan, new_chunk
                                      new_ssd_state_passing)
 
 # Granite 4.0-H POC (VLLM_GRANITE_PREFILL_FAST=1 or "scan"): with one B/C group the per-head copies of
-# B (nchunks, chunk, nheads, dstate) and of C^T B (nchunks, nheads, chunk, chunk; 537 MB of float32 for
-# a 4096-token prompt) are not materialized; the element-wise kernels that consume them broadcast the
+# B (nchunks, chunk, nheads, dstate) and of C^T B (nchunks, nheads, chunk, chunk) are not materialized; the element-wise kernels that consume them broadcast the
 # single group over the heads. Same values, same operations per element.
 BROADCAST_GROUPS = os.environ.get("VLLM_GRANITE_PREFILL_FAST", "0") in ("1", "scan")
 
