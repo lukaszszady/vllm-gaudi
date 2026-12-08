@@ -4966,7 +4966,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             hidden_states = self.model.forward(input_ids=token_ids,
                                                positions=position_ids,
                                                attn_metadata=trimmed_attn_metadata,
-                                               kv_caches=kv_caches,
                                                inputs_embeds=inputs_embeds,
                                                model_mm_kwargs=model_mm_kwargs,
                                                lora_mask=lora_mask,
