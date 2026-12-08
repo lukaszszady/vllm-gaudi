@@ -1919,6 +1919,20 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.model_has_chunked_attention = False
         self.is_causal = False
 
+    def _make_defragmenter(self, hybrid: bool = False) -> OnlineDefragmenter:
+        """Defragmenter of the attention KV caches (contiguous paged attention).
+
+        In Mamba hybrids only the attention layers have token-addressed K/V caches; the Mamba state
+        tensors are indexed by blocks of other cache groups, so they are neither swapped nor counted.
+        """
+        if self.num_mamba_like_layers > 0 and not hybrid:
+            # Attention layers hold (key, value, key scales, value scales); Mamba layers hold their
+            # state tensors (conv, ssm), also as a tuple.
+            attn_caches = [cache for cache in self.kv_caches if isinstance(cache, tuple) and len(cache) == 4]
+            if attn_caches:
+                return OnlineDefragmenter(attn_caches, self.attn_block_size)
+        return OnlineDefragmenter(self.kv_caches, self.block_size, hybrid=hybrid)
+
     def _resolve_block(self, block_id):
         if not getattr(self, 'defragmenter', None):
             return block_id
@@ -5536,13 +5550,30 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 and not warmup_mode):
             return
 
-        new = {req.req_id: flatten(req.block_ids) for req in scheduler_output.scheduled_new_reqs if req.block_ids}
-        #TODO: Add support for preempted blocks
+        if self.num_mamba_like_layers > 0:
+            # Only the blocks of the attention cache group are KV blocks (see _make_defragmenter).
+            attn_gid = self._get_attention_group_id_for_hybrid()
+
+            def kv_blocks(block_ids):
+                return list(block_ids[attn_gid])
+        else:
+            kv_blocks = flatten
+        new = {req.req_id: kv_blocks(req.block_ids) for req in scheduler_output.scheduled_new_reqs if req.block_ids}
+        cached_reqs = scheduler_output.scheduled_cached_reqs
         cached = {
-            req_id: flatten(new_block_ids)
-            for req_id, new_block_ids in zip(scheduler_output.scheduled_cached_reqs.req_ids,
-                                             scheduler_output.scheduled_cached_reqs.new_block_ids) if new_block_ids
+            req_id: kv_blocks(new_block_ids)
+            for req_id, new_block_ids in zip(cached_reqs.req_ids, cached_reqs.new_block_ids) if new_block_ids
         }
+        # Preemption: the scheduler returns the blocks of a preempted request to the pool, and the request
+        # later resumes with a complete new block list. Drop its blocks from the bookkeeping when it is
+        # preempted (and again when it resumes, for schedulers that do not report preemptions), otherwise
+        # they stay counted as used until the request finishes and keep the used range (and with it the
+        # contiguous PA bucket) larger than needed.
+        if os.environ.get("VLLM_DEFRAG_HANDLE_PREEMPTION", "0") == "1":
+            dropped = set(getattr(scheduler_output, "preempted_req_ids", None) or ())
+            dropped.update(req_id for req_id in getattr(cached_reqs, "resumed_req_ids", ()) if req_id in cached)
+            if dropped:
+                self.defragmenter.update_state({}, sorted(dropped))
         self.defragmenter.update_state(new | cached, scheduler_output.finished_req_ids)
         self.defragmenter.defragment()
 
@@ -6514,6 +6545,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     htorch.core.mark_step()
                 if not disable_mark_scales_as_const:
                     htcore.hpu_initialize(self.model, mark_only_scales_as_const=True)
+                # Stack the FP8 MoE expert weights into a few graph inputs (VLLM_GRANITE_FP8_MOE_STACKED).
+                from vllm_gaudi.ops import granite_fp8_moe
+                if granite_fp8_moe.ENABLED and config.quantize and not is_fake_hpu():
+                    granite_fp8_moe.install(self.model)
+                    htorch.core.mark_step()
             self.inc_initialized_successfully = True
             self.model_memory_usage = m_inc.consumed_device_memory
             logger.info("Preparing model with INC took %.4f GB", self.model_memory_usage / float(2**30))
@@ -8011,9 +8047,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             )
 
         if not self.is_pooling_model:
-            self.defragmenter = OnlineDefragmenter(self.kv_caches,
-                                                   self.block_size,
-                                                   hybrid=self.is_kimi_k3 and self.num_mamba_like_layers > 0)
+            self.defragmenter = self._make_defragmenter(hybrid=self.is_kimi_k3 and self.num_mamba_like_layers > 0)
         # Profiling
         prompt_profile_cfg, decode_profile_cfg = self._read_profiling_cfg()
         if prompt_profile_cfg or decode_profile_cfg:
@@ -8118,9 +8152,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # reusing defragmenter used in warmup causes accuracy drops, which is why we re-create
         # and re-initialize it.
         if not self.is_pooling_model:
-            self.defragmenter = OnlineDefragmenter(self.kv_caches,
-                                                   self.block_size,
-                                                   hybrid=self.is_kimi_k3 and self.num_mamba_like_layers > 0)
+            self.defragmenter = self._make_defragmenter(hybrid=self.is_kimi_k3 and self.num_mamba_like_layers > 0)
 
     def shutdown_inc(self, suppress=suppress, finalize_calibration=finalize_calibration):
         global shutdown_inc_called

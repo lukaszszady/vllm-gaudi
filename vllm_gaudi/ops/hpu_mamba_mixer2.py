@@ -4,6 +4,8 @@
 # Added by the IBM Team, 2024
 # Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/mamba/mamba_mixer2.py
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -39,15 +41,93 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_gaudi.ops.granite_causal_conv1d import (
     granite_causal_conv1d_fn,
+    granite_causal_conv1d_fn_token_major,
     granite_causal_conv1d_update,
     granite_causal_conv1d_update_spec,
+    granite_causal_conv1d_update_token_major,
 )
+from vllm_gaudi.ops import g4_custom_ops
 from vllm_gaudi.ops.ssd_combined import hpu_mamba_chunk_scan_combined_varlen
 from vllm_gaudi.ops.ops_selector import get_selective_state_update_impl, selective_state_update_spec
 from vllm_gaudi.extension.runtime import get_config
 from vllm_gaudi.extension.logger import logger as init_logger
 
 logger = init_logger()
+
+_FAST_DECODE = os.environ.get("VLLM_MAMBA_FAST_DECODE", "1") == "1"
+_PREFETCH_STATES = os.environ.get("VLLM_MAMBA_PREFETCH_STATES", "1") == "1"
+
+# Prefill causal conv1d in the (seqlen, dim) layout of the in_proj output, without transposing the whole tensor.
+PREFILL_TOKEN_MAJOR_CONV = os.environ.get("VLLM_GRANITE_PREFILL_FAST", "0") in ("1", "conv")
+
+# Gated RMS norm in one TPC kernel (custom_op::mamba2_gated_rmsnorm_v4 for decode batches, _v3 for prefill),
+# bit-identical with the reference path. Token counts outside the verified ranges use the reference path.
+_GATED_NORM_OP = "mamba2_gated_rmsnorm_v3"
+_GATED_NORM_OP_DECODE = "mamba2_gated_rmsnorm_v4"
+_GATED_NORM_KERNEL = (os.environ.get("VLLM_GRANITE_GATED_NORM_KERNEL", "0") == "1" and g4_custom_ops.has(_GATED_NORM_OP)
+                      and g4_custom_ops.has(_GATED_NORM_OP_DECODE))
+_GATED_NORM_DECODE_MAX_TOKENS = 64
+_GATED_NORM_EXACT_DECODE_MIN = int(os.environ.get("VLLM_GRANITE_GATED_NORM_EXACT_DECODE_MIN", "2"))
+_GATED_NORM_EXACT_DECODE_MAX = int(os.environ.get("VLLM_GRANITE_GATED_NORM_EXACT_DECODE_MAX", "32"))
+_GATED_NORM_EXACT_PREFILL_MIN = int(os.environ.get("VLLM_GRANITE_GATED_NORM_EXACT_PREFILL_MIN", "1024"))
+
+
+def _gated_norm_op(x: torch.Tensor) -> str | None:
+    """Name of the gated norm custom op for this input, None for the reference path (plain branches only:
+    the shape can be symbolic while the graph is traced)."""
+    if not (_GATED_NORM_KERNEL and x.dim() == 2 and x.dtype == torch.bfloat16 and x.shape[1] % 512 == 0):
+        return None
+    if x.shape[0] <= _GATED_NORM_DECODE_MAX_TOKENS:
+        if x.shape[0] > _GATED_NORM_EXACT_DECODE_MAX:
+            return None
+        if x.shape[0] < _GATED_NORM_EXACT_DECODE_MIN:
+            return None
+        return _GATED_NORM_OP_DECODE
+    # mamba2_gated_rmsnorm_v3 has the row length of this model as a constant.
+    if x.shape[0] < _GATED_NORM_EXACT_PREFILL_MIN:
+        return None
+    if x.shape[1] != 8192:
+        return None
+    return _GATED_NORM_OP
+
+
+def _ssm_decode_update(
+    ssm_state: torch.Tensor,
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor,
+    dt_bias: torch.Tensor,
+    load_indices: torch.Tensor,
+    store_indices: torch.Tensor,
+    state: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-token SSM state update for n_groups == 1; returns y (batch, nheads, head_dim). The new state
+    rows are written to ssm_state at store_indices.
+
+    Bit-identical to the index_select + selective_state_update_ref + index_copy_ path: the same
+    expanded dt/dt_bias/D math and the same einsum for y (a single (batch, nheads*head_dim, dstate)
+    x (batch, dstate, 1) bmm is much slower on the MME, and per-head softplus changes the fused
+    kernel's rounding). The state rows may be gathered by the caller ahead of time, so the gather can
+    overlap the in_proj GEMMs.
+
+    ssm_state: (num_slots, nheads, head_dim, dstate); x: (batch, nheads, head_dim);
+    dt: (batch, nheads); A (float32), D, dt_bias: (nheads,); B, C: (batch, dstate);
+    state: ssm_state rows of load_indices if the caller gathered them already.
+    """
+    nheads, head_dim = x.shape[1], x.shape[2]
+    dt = F.softplus(dt[:, :, None].expand(-1, -1, head_dim) + dt_bias[:, None].expand(-1, head_dim), threshold=20.0)
+    dA = torch.exp(dt * A[None, :, None]).unsqueeze(-1)
+    dx = (dt * x).unsqueeze(-1)
+    if state is None:
+        state = torch.index_select(ssm_state, 0, load_indices.long())
+    state = (state * dA + dx * B[:, None, None, :]).to(ssm_state.dtype)
+    y = torch.einsum("bhdn,bhn->bhd", state, C[:, None, :].expand(-1, nheads, -1))
+    y += (x * D[:, None].expand(-1, head_dim)).to(y.dtype)
+    ssm_state.index_copy_(0, store_indices.long(), state)
+    return y.to(x.dtype)
 
 
 def _select_cache_group(t: torch.Tensor, group_idx: torch.Tensor) -> torch.Tensor:
@@ -115,6 +195,14 @@ class HPUMixer2RMSNormGated(Mixer2RMSNormGated):
         #   3. The general case can be pretty complicated so we AllGather
         #      the input and then redundantly compute the RMSNorm.
         input_dtype = x.dtype
+        op_name = None
+        if (self.use_rms_norm and self.n_groups == 1 and self.tp_size == 1 and gate.shape == x.shape
+                and gate.dtype == x.dtype):
+            op_name = _gated_norm_op(x)
+        if op_name is not None:
+            eps = torch.full((1, ), self.variance_epsilon, dtype=torch.float32, device=x.device)
+            out = getattr(torch.ops.custom_op, op_name)(x, gate, self.weight, eps)
+            return out
         x = x * nn.functional.silu(gate.to(torch.float32))
         if not self.use_rms_norm:
             return x.to(input_dtype)
@@ -324,6 +412,9 @@ class HPUMambaMixer2(MambaMixer2):
     ):
         hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
 
+        # Issued before in_proj so the TPC state gathers can overlap the MME GEMMs.
+        prefetched = self._gather_decode_states()
+
         if self._quantized_in_proj:
             # Quantized in_proj: run the standard quant-aware projection and
             # split its output. gate is the leading tped_intermediate_size
@@ -356,7 +447,7 @@ class HPUMambaMixer2(MambaMixer2):
         )
 
         # 3. conv + SSM on TPC — overlaps with GEMM 2 on MME
-        self.conv_ssm_forward(states_proj, ssm_output)
+        self.conv_ssm_forward(states_proj, ssm_output, prefetched)
 
         # 4. gated MLP (needs both gate from GEMM 2 and ssm_output)
         hidden_states_varlen = self.norm(ssm_output, gate)
@@ -392,6 +483,8 @@ class HPUMambaMixer2(MambaMixer2):
     # Called from apply_model_specific_patches() in hpu_model_runner.
     # ------------------------------------------------------------------
     def _init_split_weights(self):
+        # (width, dim) float32 taps for granite_causal_conv1d_update_token_major.
+        self.register_buffer("_conv_weight_t", self.conv_weights.t().float().contiguous(), persistent=False)
         # The split-GEMM optimization slices the raw in_proj weight and calls
         # a plain F.linear, which is only valid for an unquantized weight whose
         # logical layout is [out, hidden]. For a quantized in_proj (e.g. FP8
@@ -421,10 +514,29 @@ class HPUMambaMixer2(MambaMixer2):
 
         self._split_weights_ready = True
 
+    def _use_fast_decode(self, conv_state: torch.Tensor) -> bool:
+        return (self.num_spec == 0 and _FAST_DECODE and self.n_groups // self.tp_size == 1
+                and conv_state.shape[-1] == self.tped_conv_size)
+
+    def _gather_decode_states(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """conv/SSM state rows of the decode batch for the fast decode path, else None."""
+        if not _PREFETCH_STATES:
+            return None
+        attn_metadata = get_forward_context().attn_metadata
+        if attn_metadata is None or attn_metadata.is_prompt:
+            return None
+        conv_state, ssm_state = self.kv_cache[0], self.kv_cache[1]
+        if not self._use_fast_decode(conv_state):
+            return None
+        load = _select_cache_group(attn_metadata.load_indices_tensor, self.cache_group_idx)
+        init_ssm = torch.index_select(ssm_state, 0, load.long())
+        return conv_state.index_select(0, load), init_ssm
+
     def conv_ssm_forward(
         self,
         states_proj: torch.Tensor,
         output: torch.Tensor,
+        prefetched: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         # states_proj contains [x, B, C, dt] (gate already split off).
         hidden_states_B_C, dt = torch.split(
@@ -481,7 +593,22 @@ class HPUMambaMixer2(MambaMixer2):
         has_decode = not attn_metadata.is_prompt
 
         # Process prefill requests
-        if has_prefill:
+        if has_prefill and PREFILL_TOKEN_MAJOR_CONV and not enable_prefix_caching \
+                and conv_state.shape[-1] == self.tped_conv_size:
+            assert padding_mask_flat is not None
+            dt = dt * padding_mask_flat
+            hidden_states_B_C = granite_causal_conv1d_fn_token_major(
+                hidden_states_B_C,
+                self._conv_weight_t,
+                self.conv1d.bias,
+                conv_state,
+                query_start_loc_p,
+                load_indices_tensor,
+                store_indices_tensor,
+                has_initial_state=has_initial_states_p,
+                activation=self.activation,
+            )
+        elif has_prefill:
             assert padding_mask_flat is not None
             x = hidden_states_B_C.transpose(0, 1)
             hidden_states_B_C = hidden_states_B_C * padding_mask_flat
@@ -504,13 +631,14 @@ class HPUMambaMixer2(MambaMixer2):
                 is_prompt=True,
             ).transpose(0, 1)
 
+        if has_prefill:
             hidden_states_B_C = hidden_states_B_C * padding_mask_flat
             hidden_states_p, B_p, C_p = self.split_hidden_states_B_C_fn(hidden_states_B_C)
 
             # 3. State Space Model sequence transformation
             initial_states = None
             # A 0-dim tensor instead of a bool graph-breaks here, which splits
-            # the prefill graph (see mamba_prep_initial_states).
+            # the prefill graph (see the mamba initial-states metadata).
             if attn_metadata.prep_initial_states:
                 initial_states = ssm_state[load_indices_tensor]
 
@@ -553,6 +681,34 @@ class HPUMambaMixer2(MambaMixer2):
             assert use_spec_decode or self.num_spec == 0, \
                 "speculative decoding requires the mamba_spec_* decode metadata"
 
+        if has_decode and self._use_fast_decode(conv_state):
+            init_conv, init_ssm = prefetched if prefetched is not None else (None, None)
+            hidden_states_B_C = granite_causal_conv1d_update_token_major(
+                hidden_states_B_C,
+                conv_state,
+                self._conv_weight_t,
+                self.conv1d.bias,
+                self.activation,
+                load_indices_tensor,
+                store_indices_tensor,
+                init_state=init_conv,
+            )
+            hidden_states_d, B_d, C_d = self.split_hidden_states_B_C_fn(hidden_states_B_C)
+            y = _ssm_decode_update(
+                ssm_state,
+                hidden_states_d.view(-1, self.num_heads // self.tp_size, self.head_dim),
+                dt,
+                self.A,
+                B_d,
+                C_d,
+                self.D,
+                self.dt_bias,
+                load_indices_tensor,
+                store_indices_tensor,
+                state=init_ssm,
+            )
+            output.copy_(y.view(output.shape))
+        elif has_decode:
             # 2. Convolution sequence transformation
             if use_spec_decode:
                 hidden_states_B_C = granite_causal_conv1d_update_spec(

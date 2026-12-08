@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import os
 from collections.abc import Iterable
 from functools import cached_property
 
@@ -8,8 +9,20 @@ from vllm.v1.request import Request, RequestStatus
 import vllm_gaudi.envs as gaudi_envs
 from vllm_gaudi.v1.core.sched.hpu_scheduler import HPUScheduler
 
+# Never give a prompt a partial prefill chunk when the rest of it fits into one step.
+_WHOLE_PROMPT_PREFILL = os.environ.get("VLLM_WHOLE_PROMPT_PREFILL", "0") == "1"
+
 
 class HPUAsyncScheduler(HPUScheduler, AsyncScheduler):
+
+    def _reserve_prefill_lookahead(self, request: Request, num_computed_tokens: int, num_new_tokens: int) -> int:
+        """HPU override (VLLM_WHOLE_PROMPT_PREFILL=1): keep prompts whole."""
+        num_new_tokens = super()._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+        if _WHOLE_PROMPT_PREFILL and num_new_tokens > 0:
+            remaining = request.num_tokens - num_computed_tokens
+            if num_new_tokens < remaining <= self.max_num_scheduled_tokens - self.max_num_running_reqs:
+                return 0
+        return num_new_tokens
 
     def schedule(self, throttle_prefills: bool = False):
         """HPU override: fix stale cached-token accounting after preemption.
