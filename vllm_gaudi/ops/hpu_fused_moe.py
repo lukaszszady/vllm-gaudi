@@ -306,13 +306,9 @@ def _swigluoai_moe(
 # logits), two TPC nodes less in the routing chain every MoE layer waits for.
 _MOE_TOPK_FIRST = os.environ.get("VLLM_GRANITE_MOE_TOPK_FIRST", "0") == "1"
 
-# Granite 4.0-H POC, stage 2 (VLLM_GRANITE_MOE_ROUTE_KERNEL=1): the routing of a decode batch (softmax,
-# top-k, renormalization: three kernels the MoE layer waits for with an idle MME) runs in one TPC kernel,
-# custom_op::moe_route_topk: top-k on the logits and softmax over the k selected ones, which is the same
-# function. Batches above _MOE_ROUTE_MAX_TOKENS tokens (prefill) keep the reference path: the kernel is
-# sequential per token and the bitonic top-k is faster there.
-_MOE_ROUTE_KERNEL = os.environ.get("VLLM_GRANITE_MOE_ROUTE_KERNEL", "0") == "1"
-_MOE_ROUTE_MAX_TOKENS = 64
+# The routing of a decode batch (softmax, top-k)
+# runs in PyTorch instead of a custom kernel to maintain accuracy.
+_MOE_ROUTE_KERNEL = False
 
 
 def model_has_quant_config() -> bool:
@@ -477,11 +473,7 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         else:
             import torch.nn.functional as F
 
-            if (_MOE_ROUTE_KERNEL and router_logits.dim() == 2 and router_logits.shape[0] <= _MOE_ROUTE_MAX_TOKENS
-                    and router_logits.shape[1] <= 128 and router_logits.dtype == torch.bfloat16
-                    and layer.top_k <= 64 and g4_custom_ops.has("moe_route_topk")):
-                topk_weights, topk_ids = torch.ops.custom_op.moe_route_topk(router_logits, layer.top_k)
-            elif self.model_type == "gpt_oss" or _MOE_TOPK_FIRST:
+            if self.model_type == "gpt_oss" or _MOE_TOPK_FIRST:
                 topk_weights, topk_ids = torch.topk(router_logits, layer.top_k, dim=-1)
                 topk_weights = F.softmax(topk_weights, dim=-1, dtype=torch.float32)
             else:

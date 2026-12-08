@@ -140,9 +140,8 @@ def dense_state_mode() -> int:
     return _dense_state_mode if DENSE_STATE else 0
 
 
-# custom_op::mamba2_ssm_state_update runs the mamba2_ssm_state_update_fwd_bf16 TPC kernel (see g4_custom_ops).
-_SSM_STATE_KERNEL_MODE = os.environ.get("VLLM_MAMBA_SSM_STATE_KERNEL", "1")
-_SSM_KERNEL = g4_custom_ops.has("mamba2_ssm_state_update") and _SSM_STATE_KERNEL_MODE == "1"
+# The SSM state-update kernel is disabled to maintain accuracy.
+_SSM_KERNEL = False
 
 # Granite 4.0-H POC, stage 2 (VLLM_MAMBA_SSM_Y_KERNEL=1, or "fast"): the decode SSM step runs
 # custom_op::mamba2_ssm_step[_fast], which updates the state rows and contracts them with C in one pass
@@ -151,11 +150,7 @@ _SSM_KERNEL = g4_custom_ops.has("mamba2_ssm_state_update") and _SSM_STATE_KERNEL
 # (slots, heads, head_dim, dstate) shape, but a slot holds (heads, dstate, head_dim) data. Prefill
 # transposes the state it loads and stores; the dense decode state and its write-back copy raw rows.
 # VLLM_MAMBA_SSM_KERNEL_LIB must point to a library with the op (custom_op/g4_ops*.so).
-_SSM_Y_MODE = os.environ.get("VLLM_MAMBA_SSM_Y_KERNEL", "0")
-_SSM_Y_KERNEL = _SSM_KERNEL and _SSM_Y_MODE in ("1", "fast") and g4_custom_ops.has("mamba2_ssm_step")
-if _SSM_Y_MODE != "0":
-    logger.info("Mamba2 decode SSM step with y in the kernel (VLLM_MAMBA_SSM_Y_KERNEL=%s): %s", _SSM_Y_MODE,
-                "on" if _SSM_Y_KERNEL else "OFF, the op library has no mamba2_ssm_step")
+_SSM_Y_KERNEL = False
 
 
 # Granite 4.0-H POC, stage 2 (VLLM_GRANITE_GATED_NORM_KERNEL=1, or "decode" / "prefill" for one of the
@@ -173,7 +168,7 @@ _GATED_NORM_MODE = os.environ.get("VLLM_GRANITE_GATED_NORM_KERNEL", "0")
 #            in float32 rounded once, but another order of the sum: about one element per hundred rows
 #            differs in the last bf16 bit, which changes a third of the gsm8k answers and lowered the mean
 #            accuracy by 0.3 pp. "" and "_v2" differ in the rounding of the last step as well.
-_GATED_NORM_VARIANT = os.environ.get("VLLM_GRANITE_GATED_NORM_VARIANT", "_v1")
+_GATED_NORM_VARIANT = os.environ.get("VLLM_GRANITE_GATED_NORM_VARIANT", "exact")
 _GATED_NORM_EXACT = _GATED_NORM_VARIANT == "exact"
 _GATED_NORM_OP = "mamba2_gated_rmsnorm" + ("_v3" if _GATED_NORM_EXACT else _GATED_NORM_VARIANT)
 _GATED_NORM_OP_DECODE = "mamba2_gated_rmsnorm" + ("_v4" if _GATED_NORM_EXACT else _GATED_NORM_VARIANT)
@@ -215,11 +210,10 @@ GATED_NORM_CHECK = os.environ.get("VLLM_GRANITE_GATED_NORM_CHECK", "0") == "1"
 # (VLLM_MAMBA_DECODE_PREP_D=0: two bf16 roundings as written in PyTorch). VLLM_MAMBA_DECODE_PREP_VARIANT
 # selects the silu of the conv sum (bits 0-1; 1 = bf16 exp and div, the ComplexGuid expansion of silu
 # for a bf16 tensor; 0 = float32 silu) and the conv sum (+4 = fused multiply-add chain).
-_PREP_MODE = os.environ.get("VLLM_MAMBA_DECODE_PREP_KERNEL", "0")
-_PREP_OP = "mamba2_decode_prep_v" + os.environ.get("VLLM_MAMBA_DECODE_PREP_VARIANT", "5")
-_PREP_STEP_OP = "mamba2_ssm_step_x" + ("" if os.environ.get("VLLM_MAMBA_DECODE_PREP_D", "1") == "0" else "1")
-_PREP_KERNEL = (_SSM_Y_KERNEL and _PREP_MODE == "1" and g4_custom_ops.has(_PREP_OP)
-                and g4_custom_ops.has(_PREP_STEP_OP))
+_PREP_MODE = "0"
+_PREP_OP = "mamba2_decode_prep_v5"
+_PREP_STEP_OP = "mamba2_ssm_step_x1"
+_PREP_KERNEL = False
 if _PREP_MODE != "0":
     logger.info("Mamba2 decode prep kernel (VLLM_MAMBA_DECODE_PREP_KERNEL=%s): %s", _PREP_MODE,
                 f"{_PREP_OP} + {_PREP_STEP_OP}" if _PREP_KERNEL else "OFF, needs VLLM_MAMBA_SSM_Y_KERNEL=1 "
