@@ -138,7 +138,7 @@ def granite_causal_conv1d_fn_token_major(
     Same arithmetic as granite_causal_conv1d_fn without prefix caching (fp32 taps in the same
     order, then bias, cast, activation), but the sequence stays dim-contiguous: the caller does not
     transpose the (seqlen, dim) tensor to (dim, seqlen) and back, which were two physical
-    transposes of the whole tensor per Mamba layer (2 x 69 MB for a 4096-token Granite 4.0-H prompt).
+    transposes of the whole tensor per Mamba layer.
 
     x: (seqlen, dim); weight_t: (width, dim) float32; conv_states: (num_slots, width - 1, dim).
     Returns the (seqlen, dim) output.
@@ -215,8 +215,7 @@ def granite_causal_conv1d_update_token_major(
     load_cache_indices: torch.Tensor,
     store_cache_indices: torch.Tensor,
     init_state: torch.Tensor | None = None,
-    store: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> torch.Tensor:
     """Single-token (decode) causal conv1d update in the (batch, width, dim) layout of conv_state.
 
     Same arithmetic as granite_causal_conv1d_update (fp32 taps in the same order, then bias,
@@ -225,9 +224,8 @@ def granite_causal_conv1d_update_token_major(
     gather_nd/scatter_nd.
 
     x: (batch, dim); conv_state: (num_slots, width - 1, dim); weight_t: (width, dim) float32;
-    init_state: conv_state rows of load_cache_indices if the caller gathered them already (or the
-    dense state rows of the batch); store: write the new state rows back to conv_state.
-    Returns (output, new state rows (batch, width - 1, dim)).
+    init_state: conv_state rows of load_cache_indices if the caller gathered them already.
+    The new state rows are written to conv_state at store_cache_indices. Returns the output.
     """
     if init_state is None:
         init_state = conv_state.index_select(0, load_cache_indices)
@@ -237,11 +235,9 @@ def granite_causal_conv1d_update_token_major(
         out = out + seq_input[:, k] * weight_t[k]
     if bias is not None:
         out = out + bias.float()
-    new_state = seq_input[:, 1:]
-    if store:
-        conv_state.index_copy_(0, store_cache_indices, new_state)
+    conv_state.index_copy_(0, store_cache_indices, seq_input[:, 1:])
     out = _apply_activation(out.to(seq_input.dtype), _normalize_activation(activation))
-    return out.to(x.dtype), new_state
+    return out.to(x.dtype)
 
 
 def granite_causal_conv1d_fn_update(
