@@ -27,18 +27,18 @@ from vllm_gaudi.v1.worker.hpu_model_runner import HPUModelRunner
     ("env_value", "expected"),
     [
         ("", []),
-        # Each entry is a (width, height, count_spec) triple. The count_spec
+        # Each entry is a (width, height, count_spec, frame_spec) tuple. The count_spec
         # is how the operator declares which vision-tower item counts warmup
         # compiles graphs for; the runner never enumerates counts on its own.
-        ("1024x768", [(1024, 768, None)]),
-        ("1024x768,768x1024", [(1024, 768, None), (768, 1024, None)]),
+        ("1024x768", [(1024, 768, None, None)]),
+        ("1024x768,768x1024", [(1024, 768, None, None), (768, 1024, None, None)]),
         # tolerate surrounding whitespace and a trailing comma
-        (" 1024x768 , 768x1024 ", [(1024, 768, None), (768, 1024, None)]),
-        ("1024x768,", [(1024, 768, None)]),
+        (" 1024x768 , 768x1024 ", [(1024, 768, None, None), (768, 1024, None, None)]),
+        ("1024x768,", [(1024, 768, None, None)]),
         # uppercase separator
-        ("1024X768", [(1024, 768, None)]),
+        ("1024X768", [(1024, 768, None, None)]),
         # non-square / portrait / extreme-wide are preserved verbatim
-        ("1920x1080,1080x1920,3440x1440", [(1920, 1080, None), (1080, 1920, None), (3440, 1440, None)]),
+        ("1920x1080,1080x1920,3440x1440", [(1920, 1080, None, None), (1080, 1920, None, None), (3440, 1440, None, None)]),
     ],
 )
 def test_parse_resolutions(env_value, expected):
@@ -49,16 +49,18 @@ def test_parse_resolutions(env_value, expected):
 @pytest.mark.parametrize(
     ("env_value", "expected"),
     [
-        # 1. "WxH"     -> count_spec None: warm ONE graph at the limit-mm
+        # 1. "WxH"     -> count_spec None, frame_spec None: warm ONE graph at the limit-mm
         #    ceiling (user_max_count). Resolution axis only.
-        ("864x480", [(864, 480, None)]),
-        # 2. "WxHxN"   -> count_spec int N: pin exactly the count-N graph. Use
+        ("864x480", [(864, 480, None, None)]),
+        # 2. "WxHxN"   -> count_spec int N, frame_spec None: pin exactly the count-N graph. Use
         #    when traffic always sends N items and caching is off.
-        ("864x480x20", [(864, 480, 20)]),
-        # 3. "WxHxN-M" -> count_spec (N, M): warm the contiguous count range
+        ("864x480x20", [(864, 480, 20, None)]),
+        # 3. "WxHxN-M" -> count_spec (N, M), frame_spec None: warm the contiguous count range
         #    [N, M]. Use when the per-call uncached count varies (mixed
         #    request sizes, or prefix/image caching).
-        ("864x480x1-20", [(864, 480, (1, 20))]),
+        ("864x480x1-20", [(864, 480, (1, 20), None)]),
+        # 4. "WxHxNxf" -> count_spec int N, frame_spec int f: pin count-N and frame-f.
+        ("864x480x1x20", [(864, 480, 1, 20)]),
     ],
 )
 def test_parse_resolutions_count_spec_forms(env_value, expected):
@@ -71,17 +73,17 @@ def test_parse_resolutions_discrete_counts_via_comma():
     # captioning screenshots and count-20 video frames, nothing in between --
     # 2 graphs, not 20.
     assert HPUVisionBucketManager._parse_resolutions("864x480x1,864x480x20") == [
-        (864, 480, 1),
-        (864, 480, 20),
+        (864, 480, 1, None),
+        (864, 480, 20, None),
     ]
 
 
 def test_parse_resolutions_mixed_forms_in_one_env():
     # A single env value may mix all three forms across comma-separated entries.
     assert HPUVisionBucketManager._parse_resolutions("1024x768, 768x1024x5, 640x480x1-4") == [
-        (1024, 768, None),
-        (768, 1024, 5),
-        (640, 480, (1, 4)),
+        (1024, 768, None, None),
+        (768, 1024, 5, None),
+        (640, 480, (1, 4), None),
     ]
 
 

@@ -3312,7 +3312,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             merge_contents(dummy_prefill_input_batches[0], *dummy_prefill_input_batches[1:])
         return all_batches[0], dummy_prefill_input_batches[0] if dummy_prefill_input_batches else None
 
-
     def _create_decode_input_data(self,
                                   num_decodes,
                                   num_scheduled_tokens,
@@ -4834,9 +4833,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     decode_sampled_token_ids = decode_sampled_token_ids[:num_decodes]
                     # convert decode_sampled_token_ids as list of tensor
                     spec_decode_num_tokens = [len(v) for v in decode_sampled_token_ids]
-                    decode_sampled_token_ids = [
-                        torch.tensor(v, device="cpu").int() for v in decode_sampled_token_ids
-                    ]
+                    decode_sampled_token_ids = [torch.tensor(v, device="cpu").int() for v in decode_sampled_token_ids]
                     decode_sampled_token_ids_device = \
                         sampled_token_ids.to("hpu", non_blocking=True)
                 decode_sampled_requests.extend(self.input_batch.req_ids[:num_decodes])
@@ -5253,7 +5250,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 self.sampler = self._compile(self.sampler, fullgraph=False)
             else:
                 self.model = self._compile(self.model)
-
 
     def _compile_methods(self):
         """
@@ -6183,6 +6179,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         width: int,
         height: int,
         count_override: int | None = None,
+        frame_override: int | None = None,
     ) -> BatchedTensorInputs:
         """Dummy data for profiling and precompiling multimodal models."""
         assert self.mm_budget is not None
@@ -6199,9 +6196,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Get num_frames for video modality
         num_frames = None
         if modality == 'video':
-            mm_config_options = self.model_config.get_multimodal_config().limit_per_prompt.get(modality)
-            if mm_config_options and hasattr(mm_config_options, 'num_frames'):
-                num_frames = mm_config_options.num_frames
+            num_frames = frame_override
+            if num_frames is None:
+                mm_config_options = self.model_config.get_multimodal_config().limit_per_prompt.get(modality)
+                if mm_config_options and hasattr(mm_config_options, 'num_frames'):
+                    num_frames = mm_config_options.num_frames
 
         # Use the common helper to get dummy inputs with custom dimensions
         dummy_mm_inputs = self._get_dummy_mm_inputs_with_options(
@@ -6344,7 +6343,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     counts_to_warm = [None]
                 else:
                     image_args = None
-                    width, height, count_spec = candidates[idx]
+                    width, height, count_spec, frame_spec = candidates[idx]
                     if isinstance(count_spec, tuple):
                         lo, hi = count_spec
                         counts_to_warm = list(range(lo, min(hi, user_max_count) + 1))
@@ -6379,7 +6378,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                                        image_args=image_args,
                                                                        width=width,
                                                                        height=height,
-                                                                       count_override=count)
+                                                                       count_override=count,
+                                                                       frame_override=frame_spec)
                     dummy_encoder_outputs = \
                         self.model.embed_multimodal(
                         **batched_dummy_mm_inputs)

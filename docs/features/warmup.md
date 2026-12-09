@@ -163,13 +163,14 @@ By default, warm-up derives a spread of aspect-ratio shapes from the model's pat
 VLLM_MULTIMODAL_RESOLUTIONS=1024x768,768x1024
 ```
 
-Each entry may optionally carry an **item-count axis** that controls how many images per request are warmed at that resolution. Item counts are operator-controlled -- the runner never enumerates counts on its own -- so declare exactly what your traffic sends. Three per-entry forms are supported:
+Each entry may optionally carry an **item-count axis** that controls how many images per request are warmed at that resolution. Item counts are operator-controlled -- the runner never enumerates counts on its own -- so declare exactly what your traffic sends. Four per-entry forms are supported:
 
 | Form | Meaning |
 |------|---------|
 | `WxH` | Warm ONE graph at count = the `--limit-mm-per-prompt` ceiling (`user_max_count`). |
 | `WxHxN` | Warm ONLY the count-`N` graph. Use when traffic always sends `N` images per request and image/prefix caching is off. |
 | `WxHxN-M` | Warm the item-count RANGE `[N, M]` (clamped to `user_max_count`). Declare this when the per-call count varies -- mixed request sizes, or prefix/image caching making the uncached count land anywhere in the range. Example: `864x480x1-20`. |
+| `WxHxNxf` | Warm ONLY the count-`N` graph with `f` frames. |
 
 `N` must satisfy `1 <= N <= M`; an invalid range raises at startup.
 

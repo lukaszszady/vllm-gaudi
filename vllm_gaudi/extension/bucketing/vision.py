@@ -1,4 +1,5 @@
 import os
+import torch
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -97,21 +98,20 @@ class HPUVisionBucketManager:
 
     @staticmethod
     def _parse_resolutions(envvar):
-        """Parse VLLM_MULTIMODAL_RESOLUTIONS into (width, height, count_spec)
+        """Parse VLLM_MULTIMODAL_RESOLUTIONS into (width, height, count_spec, frame_spec)
         triples. Item counts are operator-controlled; the runner never
         enumerates counts on its own -- the operator declares exactly which
-        counts to warm. Three per-entry forms:
-
-          - "WxH"      -> count_spec None: warm ONE graph at count =
-                          user_max_count (the limit-mm-per-prompt ceiling).
-          - "WxHxN"    -> count_spec int N: warm ONLY the count-N graph. Use
-                          when traffic always sends N images and caching is off.
-          - "WxHxN-M"  -> count_spec (N, M): warm the item-count RANGE [N, M]
-                          (clamped to user_max_count). Declare this when the
-                          per-call count varies -- mixed request sizes, or
-                          prefix/image caching making the uncached count land
-                          anywhere in the range. Example: "864x480x1-20".
-
+        counts to warm. Four per-entry forms:
+        
+          - "WxH"      -> count_spec None, frame_spec None: warm ONE graph at
+                          user_max_count, and default frames.
+          - "WxHxN"    -> count_spec int N, frame_spec None: warm ONLY the
+                          count-N graph, and default frames.
+          - "WxHxN-M"  -> count_spec (N, M), frame_spec None: warm the item-count
+                          RANGE [N, M] (clamped to user_max_count), and default frames.
+          - "WxHxNxf"  -> count_spec int N, frame_spec int f: warm ONLY the
+                          count-N graph with f frames.
+        
         Counts are per-call item counts reaching the vision tower, not pixels.
         """
         if not envvar:
@@ -124,7 +124,7 @@ class HPUVisionBucketManager:
             parts = item.lower().split('x')
             if len(parts) == 2:
                 w, h = parts
-                resolutions.append((int(w), int(h), None))
+                resolutions.append((int(w), int(h), None, None))
             elif len(parts) == 3:
                 w, h, n = parts
                 if '-' in n:
@@ -134,12 +134,15 @@ class HPUVisionBucketManager:
                         raise ValueError(f"Invalid count range '{n}' in "
                                          f"VLLM_MULTIMODAL_RESOLUTIONS entry '{item}'; "
                                          "expected 'N-M' with 1 <= N <= M")
-                    resolutions.append((int(w), int(h), (lo_i, hi_i)))
+                    resolutions.append((int(w), int(h), (lo_i, hi_i), None))
                 else:
-                    resolutions.append((int(w), int(h), int(n)))
+                    resolutions.append((int(w), int(h), int(n), None))
+            elif len(parts) == 4:
+                w, h, n, f = parts
+                resolutions.append((int(w), int(h), int(n), int(f)))
             else:
                 raise ValueError(f"Invalid VLLM_MULTIMODAL_RESOLUTIONS entry '{item}'; "
-                                 "expected 'WxH', 'WxHxN', or 'WxHxN-M'")
+                                 "expected 'WxH', 'WxHxN', 'WxHxNxf', or 'WxHxN-M'")
         return resolutions
 
     def _get_multimodal_config(self, model_name):
