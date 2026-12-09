@@ -41,7 +41,7 @@ from vllm_gaudi.extension.utils import align_and_pad, pad_list, with_default
 from vllm_gaudi.extension.debug import init_debug_logger
 from vllm_gaudi.v1.worker.hpu_dp_utils import set_hpu_dp_metadata
 from vllm_gaudi.v1.worker.hpu_weight_page_cache import drop_weight_page_cache_during_load
-from vllm_gaudi.v1.worker.kv_block_layout import attn_pad_ids, contiguous_dummy_decode_layout, pad_slot_cycle
+from vllm_gaudi.v1.worker.kv_block_layout import attn_pad_ids, contiguous_dummy_decode_layout
 
 from vllm.v1.attention.backend import AttentionBackend, AttentionType
 from vllm.model_executor.layers.attention import Attention
@@ -1599,6 +1599,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                          device="cpu",
                                          pin_memory=self.pin_memory)
         self.positions_np = self.positions_cpu.numpy()
+        # Pinned staging for the packed decode H2D; two slots so a refill cannot
+        # race the in-flight transfer of the previous step
+        self._decode_packed_cpu = [
+            torch.zeros(2 * self.max_num_tokens, dtype=torch.int64, device="cpu", pin_memory=self.pin_memory)
+            for _ in range(2)
+        ]
+        self._decode_packed_idx = 0
         self.prefill_use_fusedsdpa = get_config().prompt_attn_impl == 'fsdpa_impl'
         ###############################################################
 
@@ -4234,8 +4241,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_tokens_per_req = num_tokens_per_req + [0] * (padded_batch_size - num_decodes)
 
         block_tables_list = []
+        bt_np = block_table_cpu_tensor.numpy()
         for i, n in enumerate(num_blocks):
-            seq_block_table = block_table_cpu_tensor[i, :n].tolist()
+            seq_block_table = bt_np[i, :n].tolist()
             assert len(seq_block_table) == n
             if num_tokens == 1:
                 block_tables_list.append(seq_block_table)
@@ -4247,7 +4255,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             for j in range(num_tokens):
                 if j < num_tokens_per_req[i]:
                     n_j = (int(context_lens[i]) + j) // decode_block_size + 1
-                    block_tables_list.append(seq_block_table if n_j == n else block_table_cpu_tensor[i, :n_j].tolist())
+                    block_tables_list.append(seq_block_table if n_j == n else bt_np[i, :n_j].tolist())
                 else:
                     block_tables_list.append(seq_block_table[:1])
 
@@ -4261,12 +4269,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if num_tokens == 1:
             positions[:num_decodes] = self.positions_cpu[:num_decodes].view(-1, 1)
         else:
-            # per request using universal self.positions_cpu then pad
-            position_split_tensors = torch.split(self.positions_cpu[:total_num_scheduled_tokens], num_tokens_per_req)
-            positions[:num_decodes] = \
-                pad_sequence(list(position_split_tensors),
-                                batch_first=True,
-                                padding_value=0)[:num_decodes]
+            # the runner fills input_ids_cpu/positions_cpu per request, contiguous in row order, so
+            # one flat scatter over the preallocated buffer replaces per-row split + pad_sequence
+            ntr_np = np.asarray(num_tokens_per_req[:num_decodes], dtype=np.int64)
+            fill_rows = np.repeat(np.arange(num_decodes, dtype=np.int64), ntr_np)
+            fill_start = np.concatenate(([0], np.cumsum(ntr_np)[:-1]))
+            fill_cols = np.arange(total_num_scheduled_tokens, dtype=np.int64) - np.repeat(fill_start, ntr_np)
+            fill_idx = torch.from_numpy(num_tokens * fill_rows + fill_cols)
+            positions.view(-1)[fill_idx] = self.positions_cpu[:total_num_scheduled_tokens].to(torch.int32)
 
         padded_index = torch.zeros((padded_batch_size, num_tokens), dtype=torch.int64)
         index = positions.to(torch.int64)[:num_decodes]
@@ -4307,11 +4317,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if num_tokens == 1:
             token_ids[:num_decodes] = self.input_ids_cpu[:num_decodes].view(-1, 1)
         else:
-            token_ids_split_tensors = torch.split(self.input_ids_cpu[:total_num_scheduled_tokens], num_tokens_per_req)
-            token_ids[:num_decodes] = \
-                pad_sequence(list(token_ids_split_tensors),
-                                batch_first=True,
-                                padding_value=0)[:num_decodes]
+            token_ids.view(-1)[fill_idx] = self.input_ids_cpu[:total_num_scheduled_tokens].to(torch.int32)
 
         ###################################
         # SLOT_MAPPING [batch, 1]
@@ -4331,17 +4337,25 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         slot_mapping = slot_mapping[:padded_batch_size]
         # decode_block_size is attn_block_size, so the pad row (kernel-block units, see attn_pad_ids) is exactly
         # decode_block_size slots starting at _PAD_SLOT_ID: cycling over it keeps padding tokens in the pad row.
-        dummy_slots = pad_slot_cycle(self._PAD_SLOT_ID, decode_block_size)
-        slot_mapping[num_decodes:].apply_(lambda _, ds=dummy_slots: next(ds))
+        pad_token_mask = None
         if num_tokens > 1:
-            # Padded tokens of requests with fewer drafts than the others got
-            # position 0 from pad_sequence; writing their KV there would clobber
-            # the request's first token. Send them to dummy slots as well.
-            pad_tokens = torch.arange(num_tokens)[None, :] >= torch.tensor(num_tokens_per_req[:num_decodes])[:, None]
-            num_pad_tokens = int(pad_tokens.sum())
-            if num_pad_tokens:
-                slot_mapping[:num_decodes][pad_tokens] = torch.tensor(
-                    [next(dummy_slots) for _ in range(num_pad_tokens)], dtype=slot_mapping.dtype)
+            # Padded tokens of requests with fewer drafts than the others sit at
+            # position 0 (from the zeros init); writing their KV there would
+            # clobber the request's first token. Send them to dummy slots as well.
+            pad_token_reqs = torch.tensor(num_tokens_per_req[:num_decodes])
+            pad_token_mask = torch.arange(num_tokens)[None, :] >= pad_token_reqs[:, None]
+        n_dummy_rows = (padded_batch_size - num_decodes) * num_tokens
+        n_pad_tokens = int(pad_token_mask.sum()) if pad_token_mask is not None else 0
+        if n_dummy_rows or n_pad_tokens:
+            dummy_values = (torch.remainder(
+                torch.arange(n_dummy_rows + n_pad_tokens, dtype=torch.int64, device=slot_mapping.device),
+                decode_block_size) + self._PAD_SLOT_ID)
+            slot_mapping_flat = slot_mapping.reshape(-1)
+            if n_dummy_rows:
+                slot_mapping_flat[num_decodes * num_tokens:] = dummy_values[:n_dummy_rows]
+            if n_pad_tokens:
+                slot_mapping_flat[:num_decodes * num_tokens][pad_token_mask.reshape(-1)] = \
+                    dummy_values[n_dummy_rows:]
 
         # Async scheduling with speculative decoding: the positions above count
         # all drafts of the previous step as accepted, while delta of them (per
@@ -4387,20 +4401,43 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # query_start_loc_list = [2, 3, 6, 7]
         # query_start_loc_cpu = [0, 2, 3, 6, 7]
         # logits_indices = [1, 2, 5, 6] => the last token of each request
-        query_start_loc_list = [i * num_tokens + n for i, n in enumerate(num_scheduled_tokens[:num_decodes])]
+        tokens_per_req_np = np.asarray(num_scheduled_tokens[:num_decodes], dtype=np.int64)
+        query_start_loc_list = np.arange(num_decodes, dtype=np.int64) * num_tokens + tokens_per_req_np
         query_start_loc_cpu = torch.empty((padded_batch_size + 1, ),
                                           dtype=torch.int32,
                                           device="cpu",
                                           pin_memory=self.pin_memory)
         query_start_loc_np = query_start_loc_cpu.numpy()
         query_start_loc_np[0] = 0
-        query_start_loc_np[1:num_decodes + 1] = np.array(query_start_loc_list)
+        query_start_loc_np[1:num_decodes + 1] = query_start_loc_list
 
         logits_indices[:num_decodes] = query_start_loc_cpu[1:num_decodes + 1] - 1
 
-        positions_device = async_h2d_copy(positions, device=self.device)
+        rows = padded_batch_size * num_tokens
+        # Async decode packed H2D transfer
+        h2d_staged = (positions.dtype == torch.int32 and not self.uses_mrope and rows <= self.max_num_tokens
+                      and not self.use_async_spec_decode
+                      and (not self.use_async_scheduling or self.vllm_config.max_concurrent_batches <= 2))
+        sync_packed = h2d_staged and not self.use_async_scheduling
+        if h2d_staged:
+            # Pack slots, positions, and token_ids into one transfer
+            worker = self._decode_packed_cpu[self._decode_packed_idx].view(torch.int32)
+            # a dtype view would lower to a reinterpret_cast node the graph rejects;
+            # slots (incl. the pad row) stay within int32, so the cast back is exact
+            worker[:rows].copy_(slot_mapping.reshape(-1).to(torch.int32))
+            worker[rows:rows * 2].copy_(positions.reshape(-1))
+            if sync_packed:
+                worker[rows * 2:rows * 3].copy_(token_ids.reshape(-1))
+            self._decode_packed_idx ^= 1
+            d = worker[:rows * (3 if sync_packed else 2)].to(self.device, non_blocking=True)
+            slot_mapping_device = d[:rows].to(torch.int64).view(*slot_mapping.shape)
+            positions_device = d[rows:rows * 2].view(*positions.shape)
+            if sync_packed:
+                token_ids_device = d[rows * 2:rows * 3].view(*token_ids.shape)
+        else:
+            positions_device = async_h2d_copy(positions, device=self.device)
         if async_spec_shift:
-            # The padded rows of a request are at position 0 (pad_sequence above),
+            # The padded rows of a request are at position 0,
             # so its delta would move them below 0, out of the RoPE table.
             positions_device = (positions_device - delta_rows.view(-1, 1).to(positions_device.dtype)).clamp(min=0)
         block_tables_list = self._resolve_all_blocks(block_tables_list)
@@ -4536,7 +4573,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         block_list_device = async_h2d_copy(block_list, device=self.device)
         block_usage_device = async_h2d_copy(block_usage, device=self.device)
         block_groups_device = async_h2d_copy(block_groups, device=self.device)
-        slot_mapping_device = async_h2d_copy(slot_mapping, device=self.device)
+        if not h2d_staged:
+            slot_mapping_device = async_h2d_copy(slot_mapping, device=self.device)
         if async_spec_shift:
             block_usage_device, block_groups_device = self._shift_paged_attn_buffers(
                 block_usage_device, block_groups_device, async_h2d_copy(block_ends[0], device=self.device), delta_rows,
@@ -4561,7 +4599,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         chunked_block_groups_device = async_h2d_copy(chunked_block_groups,
                                                      device=self.device) if self.model_has_chunked_attention else None
 
-        token_ids_device = async_h2d_copy(token_ids, device=self.device)
+        if not sync_packed:
+            token_ids_device = async_h2d_copy(token_ids, device=self.device)
         # when DP also enabled, some DP ranks will exeucte dummy run with empty
         # SchedulerOutput, in this case we need skip the prepare_input_ids
         if self.use_async_spec_decode and scheduler_output is not None:
@@ -6284,6 +6323,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     htorch.core.mark_step()
                 if not disable_mark_scales_as_const:
                     htcore.hpu_initialize(self.model, mark_only_scales_as_const=True)
+                if config.quantize and gaudi_envs.VLLM_HPU_MOE_STACKED_WEIGHTS and not is_fake_hpu():
+                    from vllm_gaudi.ops.fp8_stacked_moe import install as _install_stacked_moe
+
+                    _install_stacked_moe(self.model)
             self.inc_initialized_successfully = True
             self.model_memory_usage = m_inc.consumed_device_memory
             logger.info("Preparing model with INC took %.4f GB", self.model_memory_usage / float(2**30))
@@ -9275,21 +9318,7 @@ class HPUAttentionMetadataProcessor:
                 causal_mask = causal_mask | self._mm_bidirectional_block(image_seg_ids, batch_size, seq_len,
                                                                          window_size, shift, device)
 
-            # TODO: Investigate further - Removing Padding cause accuracy issue
-            # seq_lens_t = prefill_metadata.seq_lens_tensor
-            # len_mask = (torch.arange(0, seq_len, device=device, dtype=torch.int32).view(1, seq_len).lt(
-            #     seq_lens_t.unsqueeze(-1)).view(batch_size, 1, 1, seq_len))
-            # causal_mask = causal_mask.logical_and(len_mask)
-
-            mask = torch.concat((past_mask, causal_mask), dim=-1)
-            attn_bias = torch.where(mask, torch.tensor(0.0, dtype=dtype, device=device),
-                                    torch.tensor(float('-inf'), dtype=dtype, device=device))
-        elif image_seg_ids is None:
-            # CAUSAL MASK without removing padding (CAUSAL+sliding window)
-            # removing padding cause accuracy issue for images input
-            tensor = torch.full((batch_size, 1, seq_len, seq_len), device=device, dtype=dtype, fill_value=1)
-            mask = torch.tril(tensor, diagonal=shift)
-            mask = torch.triu(mask, diagonal=shift - window_size + 1)
+                        mask = torch.triu(mask, diagonal=shift - window_size + 1)
             attn_bias = torch.log(mask)
         else:
             # Gemma4 bidirectional image mask on a fresh prefill.
