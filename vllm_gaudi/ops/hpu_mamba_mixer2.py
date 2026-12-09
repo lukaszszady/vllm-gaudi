@@ -124,7 +124,7 @@ def _ssm_decode_update(
     if state is None:
         state = torch.index_select(ssm_state, 0, load_indices.long())
     state = (state * dA + dx * B[:, None, None, :]).to(ssm_state.dtype)
-    y = torch.einsum("bhdn,bhn->bhd", state, C[:, None, :].expand(-1, nheads, -1).to(state.dtype))
+    y = torch.einsum("bhdn,bhn->bhd", state.to(C.dtype), C[:, None, :].expand(-1, nheads, -1))
     y += (x * D[:, None].expand(-1, head_dim)).to(y.dtype)
     ssm_state.index_copy_(0, store_indices.long(), state)
     return y.to(x.dtype)
