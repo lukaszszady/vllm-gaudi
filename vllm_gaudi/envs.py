@@ -162,6 +162,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Call htorch.core.mark_step before HPU collectives (workaround for PT_HPU_ENABLE_LAZY_COLLECTIVES).
     "VLLM_HPU_COLLECTIVE_MARK_STEP":
     lambda: os.environ.get("VLLM_HPU_COLLECTIVE_MARK_STEP", "1").lower() in ("1", "true"),
+
+    # Number of candidates per rank for distributed sampling.
+    # 0 (default) disables distributed sampling.
+    "VLLM_HPU_DIST_SAMPLE":
+    lambda: int(os.environ.get("VLLM_HPU_DIST_SAMPLE", "0")),
+
+    # Enable HPU graphs for distributed sampling.
+    "VLLM_HPU_DIST_SAMPLE_GRAPH":
+    lambda: os.environ.get("VLLM_HPU_DIST_SAMPLE_GRAPH", "0").lower() in ("1", "true"),
+
+    # Enable internal nucleus truncation validation for distributed sampling.
+    "VLLM_HPU_DIST_SAMPLE_CHECK":
+    lambda: os.environ.get("VLLM_HPU_DIST_SAMPLE_CHECK", "0").lower() in ("1", "true"),
 }
 
 # end-env-vars-definition

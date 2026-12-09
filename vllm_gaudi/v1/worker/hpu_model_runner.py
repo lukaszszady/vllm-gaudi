@@ -5353,6 +5353,31 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Async scheduling: repair -1 placeholders before penalties read them.
         self.input_batch.update_async_output_token_ids(self._async_spec_prev_num_slots())
         sampling_metadata = self._prepare_sampling(batch_changed, request_ids, pad_to, logits_requests)
+
+        # Distributed sampling path
+        if envs.VLLM_HPU_DIST_SAMPLE > 0:
+            from vllm_gaudi.v1.sample import l4_dist_sample
+            if l4_dist_sample._eligible(self, sampling_metadata.sampling_params, self.thinking_budget_state_holder):
+                # Handle greedy vs sampling
+                if sampling_metadata.sampling_params.temperature == 0.0:
+                    sampler_output = l4_dist_sample.distributed_greedy(logits_device)
+                else:
+                    sampled_tokens, fallback = l4_dist_sample.distributed_sample(
+                        logits_device,
+                        sampling_metadata.sampling_params,
+                        k_candidates=envs.VLLM_HPU_DIST_SAMPLE,
+                        check_nucleus=envs.VLLM_HPU_DIST_SAMPLE_CHECK
+                    )
+                    if not fallback:
+                        sampler_output = sampled_tokens
+                    else:
+                        # Fallback to stock sampler
+                        sampler = self.eager_sampler if sampling_metadata.logprob_token_ids else self.sampler
+                        sampler_output = sampler(logits=logits_device, sampling_metadata=sampling_metadata)
+                
+                htorch.core.mark_step()
+                return sampler_output, sampling_metadata
+
         # The compiled sampler would recompile for every new number of logprob_token_ids rows in a call.
         sampler = self.eager_sampler if sampling_metadata.logprob_token_ids else self.sampler
         sampler_output = sampler(logits=logits_device, sampling_metadata=sampling_metadata)
