@@ -4412,7 +4412,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             # one flat scatter over the preallocated buffer replaces per-row split + pad_sequence
             ntr_np = np.asarray(num_tokens_per_req[:num_decodes], dtype=np.int64)
             fill_rows = np.repeat(np.arange(num_decodes, dtype=np.int64), ntr_np)
-            fill_start = np.concatenate(([0], np.cumsum(ntr_np)[:-1]))
+            fill_start = np.cumsum(ntr_np) - ntr_np
             fill_cols = np.arange(total_num_scheduled_tokens, dtype=np.int64) - np.repeat(fill_start, ntr_np)
             fill_idx = torch.from_numpy(num_tokens * fill_rows + fill_cols)
             positions.view(-1)[fill_idx] = self.positions_cpu[:total_num_scheduled_tokens].to(torch.int32)
@@ -4481,8 +4481,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             # Padded tokens of requests with fewer drafts than the others sit at
             # position 0 (from the zeros init); writing their KV there would
             # clobber the request's first token. Send them to dummy slots as well.
-            pad_token_reqs = torch.tensor(num_tokens_per_req[:num_decodes])
-            pad_token_mask = torch.arange(num_tokens)[None, :] >= pad_token_reqs[:, None]
+            pad_token_mask = torch.arange(num_tokens)[None, :] >= \
+            torch.tensor(num_tokens_per_req[:num_decodes])[:, None]
         n_dummy_rows = (padded_batch_size - num_decodes) * num_tokens
         n_pad_tokens = int(pad_token_mask.sum()) if pad_token_mask is not None else 0
         if n_dummy_rows or n_pad_tokens:
@@ -4540,7 +4540,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # query_start_loc_list = [2, 3, 6, 7]
         # query_start_loc_cpu = [0, 2, 3, 6, 7]
         # logits_indices = [1, 2, 5, 6] => the last token of each request
-        tokens_per_req_np = np.asarray(num_scheduled_tokens[:num_decodes], dtype=np.int64)
+        tokens_per_req_np = ntr_np
         query_start_loc_list = np.arange(num_decodes, dtype=np.int64) * num_tokens + tokens_per_req_np
         query_start_loc_cpu = torch.empty((padded_batch_size + 1, ),
                                           dtype=torch.int32,
