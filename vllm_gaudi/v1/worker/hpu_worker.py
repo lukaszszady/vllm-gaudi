@@ -386,10 +386,11 @@ class HPUWorker(WorkerBase):
         # Set random seed.
         set_random_seed(self.model_config.seed)
         # After device open, so the opened /dev/accel node identifies the card. On by default only for Kimi-K3.
-        if bind_mode() != "0" or is_kimi_k3_vllm_config(self.vllm_config):
+        mode = bind_mode()
+        if (mode != "0" and mode != "main_core") or is_kimi_k3_vllm_config(self.vllm_config):
             apply_affinity(self.rank, self.local_rank)
         with set_current_vllm_config(self.vllm_config):
-            self.model_runner = HPUModelRunner(vllm_config=self.vllm_config, is_driver_worker=self.is_driver_worker)
+        self.model_runner = HPUModelRunner(vllm_config=self.vllm_config, is_driver_worker=self.is_driver_worker, rank=self.rank, local_rank=self.local_rank)
         self.init_profiler()
 
     def shutdown(self):

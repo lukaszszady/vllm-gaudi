@@ -10,6 +10,7 @@ import contextlib
 import glob
 import os
 import re
+import threading
 
 import torch
 
@@ -32,7 +33,9 @@ def bind_mode() -> str:
         return "1"
     if value == "core":
         return "core"
-    logger.warning("HPU affinity: unknown VLLM_HPU_BIND_NUMA=%r (expected 0, 1 or core), not binding", value)
+    if value == "main_core":
+        return "main_core"
+    logger.warning("HPU affinity: unknown VLLM_HPU_BIND_NUMA=%r (expected 0, 1, core, or main_core), not binding", value)
     return "0"
 
 
@@ -73,7 +76,6 @@ def _read(path: str) -> str | None:
 
 
 def _habana_cards(sysfs: str) -> dict[str, int | None]:
-    """Maps PCI address -> module id for all Habana cards of the host."""
     cards: dict[str, int | None] = {}
     for dev in sorted(glob.glob(os.path.join(sysfs, "bus/pci/devices/*"))):
         if _read(os.path.join(dev, "vendor")) != _HABANA_VENDOR:
@@ -98,7 +100,6 @@ def _device_pci(index: str, prefix: str, sysfs: str) -> str | None:
 
 
 def find_opened_card_pci(sysfs: str = _SYSFS, proc: str = _PROC, quiet: bool = False) -> str | None:
-    """PCI address of the card whose device node this process holds open, or None."""
     found: list[str] = []
     try:
         fds = os.listdir(os.path.join(proc, "self/fd"))
@@ -122,11 +123,6 @@ def find_opened_card_pci(sysfs: str = _SYSFS, proc: str = _PROC, quiet: bool = F
 
 
 def find_env_card_pci(sysfs: str = _SYSFS, environ=None, quiet: bool = False) -> str | None:
-    """The card named by the environment, only when it names exactly one.
-
-    Under Ray every worker sees the node-wide HABANA_VISIBLE_MODULES / HL_VISIBLE_PCI_ADDRESS list, from which the
-    card of a rank cannot be told, so a list with several entries identifies nothing.
-    """
     env = os.environ if environ is None else environ
     modules = [m.strip() for m in env.get("HABANA_VISIBLE_MODULES", "").split(",") if m.strip()]
     if len(modules) == 1:
@@ -142,10 +138,6 @@ def find_env_card_pci(sysfs: str = _SYSFS, environ=None, quiet: bool = False) ->
 
 
 def find_card_pci(sysfs: str = _SYSFS, proc: str = _PROC, environ=None, quiet: bool = False) -> tuple[str | None, str]:
-    """Returns (pci, source) where source is 'opened-device', 'env' or 'none'.
-
-    ``quiet`` (binding disabled) turns the diagnostics into DEBUG: they are only interesting when we bind.
-    """
     note = logger.debug if quiet else logger.warning
     opened = find_opened_card_pci(sysfs, proc, quiet)
     guess = None
@@ -158,9 +150,7 @@ def find_card_pci(sysfs: str = _SYSFS, proc: str = _PROC, environ=None, quiet: b
             note("HPU affinity: env says card %s but the process holds %s open, using the opened device", guess, opened)
         return opened, "opened-device"
     if guess:
-        note(
-            "HPU affinity: no open Habana device node found, card %s taken from the environment "
-            "(HABANA_VISIBLE_MODULES / HL_VISIBLE_PCI_ADDRESS with a single entry)", guess)
+        note("HPU affinity: no open Habana device node found, card %s taken from the environment", guess)
         return guess, "env"
     return None, "none"
 
@@ -182,7 +172,6 @@ def _node_cpus(pci: str, node: int | None, sysfs: str) -> set[int]:
 
 
 def _physical_cores(cpus: set[int], sysfs: str) -> list[list[int]]:
-    """Groups ``cpus`` into physical cores (thread siblings), ordered by first cpu."""
     seen: set[int] = set()
     cores: list[list[int]] = []
     for cpu in sorted(cpus):
@@ -200,7 +189,6 @@ _DEVICE_NODE = re.compile(r"^(accel|hl)(\d+)$")
 
 
 def _visible_cards(sysfs: str, dev: str | None = None) -> list[str]:
-    """PCI addresses of the cards whose device nodes exist in this container; all host cards if none can be seen."""
     dev = _DEV if dev is None else dev
     found: list[str] = []
     for directory in (os.path.join(dev, "accel"), dev):
@@ -217,11 +205,6 @@ def _visible_cards(sysfs: str, dev: str | None = None) -> list[str]:
 
 
 def _core_slice(pci: str, node: int | None, cpus: set[int], sysfs: str, dev: str | None = None) -> set[int]:
-    """The share of the physical cores of ``cpus`` (node CPUs the pod may use) that belongs to this card.
-
-    The cards visible in the container that share the NUMA node split the cores evenly (in PCI order). With fewer
-    cores than cards the cores are shared round-robin, so no card ends up with an empty set.
-    """
     peers = [p for p in _visible_cards(sysfs, dev) if _numa_node(p, sysfs) == node]
     if pci not in peers:
         peers.append(pci)
@@ -238,23 +221,18 @@ def _core_slice(pci: str, node: int | None, cpus: set[int], sysfs: str, dev: str
 
 
 def _pin_all_threads(mask: set[int], proc: str) -> tuple[int, int]:
-    """sched_setaffinity pins one thread only: apply the mask to every tid. Returns (pinned, total)."""
     tids = [int(t) for t in os.listdir(os.path.join(proc, "self/task")) if t.isdigit()]
     pinned = 0
     for tid in tids:
         try:
             os.sched_setaffinity(tid, mask)
             pinned += 1
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.debug("HPU affinity: failed to pin tid %s (%s)", tid, exc)
     return pinned, len(tids)
 
 
 def apply_affinity(rank: int, local_rank: int, sysfs: str = _SYSFS, proc: str = _PROC, dev: str | None = None) -> None:
-    """Logs (and, if enabled, sets) the CPU affinity of this process. Never raises.
-
-    Call after the HPU device is acquired, so the opened device node identifies the card.
-    """
     mode = "0"
     pci: str | None = None
     source = "none"
@@ -274,21 +252,73 @@ def apply_affinity(rank: int, local_rank: int, sysfs: str = _SYSFS, proc: str = 
             node = _numa_node(pci, sysfs)
             if mode != "0":
                 allowed = _node_cpus(pci, node, sysfs) & before
-                target = _core_slice(pci, node, allowed, sysfs, dev) if mode == "core" and allowed else allowed
-                if not target:
-                    logger.warning("HPU affinity: no allowed CPU on the card's NUMA node (%s), not binding", node)
-                    target = None
-                    mode = "0"
-        if target:
-            pinned, total = _pin_all_threads(target, proc)
-            threads = f" threads_pinned={pinned}/{total}"
-            if pinned == 0:
-                mode = "0"
-            elif mode == "core" and "OMP_NUM_THREADS" not in os.environ:
-                # only the per-card slice sizes the pool; with 'node' binding the ranks share the cores, so the
-                # torch default is kept. Never raise the thread count.
-                with contextlib.suppress(Exception):
-                    torch.set_num_threads(max(1, min(len(_physical_cores(target, sysfs)), torch.get_num_threads())))
+                if mode == "main_core":
+                    cores = _physical_cores(allowed, sysfs)
+                    if not cores:
+                        logger.warning("HPU affinity: no physical cores on NUMA node %s, not binding", node)
+                        mode = "0"
+                    else:
+                        peers = [p for p in _visible_cards(sysfs, dev) if _numa_node(p, sysfs) == node]
+                        if pci not in peers: peers.append(pci)
+                        peers.sort()
+                        idx = peers.index(pci)
+                        
+                        # If cards on node > available physical cores, fallback to 'core'
+                        if len(peers) > len(cores):
+                            logger.warning("HPU affinity: %d cards on node %s, only %d cores; falling back to 'core' mode",
+                                           len(peers), node, len(cores))
+                            mode = "core"
+                        else:
+                            dedicated_core = cores[idx % len(cores)]
+                            main_thread_mask = {dedicated_core[0]}
+                            
+                            main_cores_to_exclude = set()
+                            for i in range(len(peers)):
+                                core = cores[i % len(cores)]
+                                main_cores_to_exclude.update(core)
+                            
+                            other_threads_mask = allowed - main_cores_to_exclude
+                            if not other_threads_mask:
+                                logger.warning("HPU affinity: other_threads_mask is empty on node %s; falling back to 'core' mode", node)
+                                mode = "core"
+                            else:
+                                # Pin main thread
+                                os.sched_setaffinity(0, main_thread_mask)
+                                
+                                # Pin others, skip calling thread (current tid)
+                                tids = [int(t) for t in os.listdir(os.path.join(proc, "self/task")) if t.isdigit()]
+                                calling_tid = threading.get_native_id()
+                                pinned_others = 0
+                                for tid in tids:
+                                    if tid == calling_tid: continue
+                                    try:
+                                        os.sched_setaffinity(tid, other_threads_mask)
+                                        pinned_others += 1
+                                    except OSError: pass
+                                threads = f" main_core={dedicated_core[0]} others_pinned={pinned_others}/{len(tids)-1}"
+                                mode = "main_core"
+                
+                if mode == "core":
+                    target = _core_slice(pci, node, allowed, sysfs, dev) if allowed else None
+                    if not target:
+                        logger.warning("HPU affinity: no allowed CPU on the card's NUMA node (%s), not binding", node)
+                        target = None
+                        mode = "0"
+                elif mode == "1":
+                    target = allowed
+                    if not target:
+                        logger.warning("HPU affinity: no allowed CPU on the card's NUMA node (%s), not binding", node)
+                        target = None
+                        mode = "0"
+                
+                if mode != "main_core" and target:
+                    pinned, total = _pin_all_threads(target, proc)
+                    threads = f" threads_pinned={pinned}/{total}"
+                    if pinned == 0:
+                        mode = "0"
+                    elif mode == "core" and "OMP_NUM_THREADS" not in os.environ:
+                        with contextlib.suppress(Exception):
+                            torch.set_num_threads(max(1, min(len(_physical_cores(target, sysfs)), torch.get_num_threads())))
     except Exception as exc:
         logger.warning("HPU affinity: binding failed (%s: %s), continuing unbound", type(exc).__name__, exc)
         mode = "0"

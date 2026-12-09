@@ -5446,6 +5446,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         scheduler_output: "SchedulerOutput",
         warmup_mode: bool = False,
     ) -> ModelRunnerOutput | None:
+                if self._pin_main_core and not self._affinity_applied:                    from vllm_gaudi.v1.worker.hpu_affinity import apply_affinity                    apply_affinity(self.rank, self.local_rank)                    self._affinity_applied = True
 
         self.run_defragmenter(scheduler_output, warmup_mode)
 
