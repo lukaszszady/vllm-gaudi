@@ -113,6 +113,26 @@ def pipelined_pa(attn, value, block_bias, block_groups, block_mapping, sink, bat
         attn, block_max, block_sums = torch.ops.hpu.block_softmax(attn, block_bias, block_groups)
         if attn.dtype == torch.float32:
             attn = attn.to(value.dtype)
+        if get_config().pa_fused_mult and sink is None and block_max.dtype == attn.dtype:
+            if get_config().pa_staged:
+                group_max, group_sum = torch.ops.hpu.block_softmax_staged_sum_max(block_max,
+                                                                                  block_sums.to(block_max.dtype),
+                                                                                  block_groups, batch_size)
+                attn = matmul_av_op(attn, value)
+                return torch.ops.hpu.block_softmax_adjustment(group_max,
+                                                              group_sum,
+                                                              block_groups,
+                                                              batch_size,
+                                                              list(attn.shape),
+                                                              attn_fused_mult=attn,
+                                                              is_staged=True)
+            attn = matmul_av_op(attn, value)
+            return torch.ops.hpu.block_softmax_adjustment(block_max,
+                                                          block_sums.to(block_max.dtype),
+                                                          block_groups,
+                                                          batch_size,
+                                                          list(attn.shape),
+                                                          attn_fused_mult=attn)
     else:
         if block_bias is not None:
             attn.add_(block_bias)
