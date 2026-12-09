@@ -36,15 +36,17 @@ from vllm_gaudi.v1.worker.hpu_model_runner import HPUModelRunner
         # Each entry is a (width, height, count_spec) triple. The count_spec
         # is how the operator declares which vision-tower item counts warmup
         # compiles graphs for; the runner never enumerates counts on its own.
-        ("1024x768", [(1024, 768, None)]),
-        ("1024x768,768x1024", [(1024, 768, None), (768, 1024, None)]),
+        ("1024x768", [(1024, 768, None, None)]),
+        ("1024x768,768x1024", [(1024, 768, None, None), (768, 1024, None, None)]),
         # tolerate surrounding whitespace and a trailing comma
-        (" 1024x768 , 768x1024 ", [(1024, 768, None), (768, 1024, None)]),
-        ("1024x768,", [(1024, 768, None)]),
+        (" 1024x768 , 768x1024 ", [(1024, 768, None, None), (768, 1024, None, None)]),
+        ("1024x768,", [(1024, 768, None, None)]),
         # uppercase separator
-        ("1024X768", [(1024, 768, None)]),
+        ("1024X768", [(1024, 768, None, None)]),
         # non-square / portrait / extreme-wide are preserved verbatim
-        ("1920x1080,1080x1920,3440x1440", [(1920, 1080, None), (1080, 1920, None), (3440, 1440, None)]),
+        ("1920x1080,1080x1920,3440x1440", [(1920, 1080, None, None), (1080, 1920, None, None), (3440, 1440, None, None)]),
+        ("864x480x20x16", [(864, 480, 20, 16)]),
+        ("864x480x1-20x16", [(864, 480, (1, 20), 16)]),
     ],
 )
 def test_parse_resolutions(env_value, expected):
@@ -57,14 +59,14 @@ def test_parse_resolutions(env_value, expected):
     [
         # 1. "WxH"     -> count_spec None: warm ONE graph at the limit-mm
         #    ceiling (user_max_count). Resolution axis only.
-        ("864x480", [(864, 480, None)]),
+        ("864x480", [(864, 480, None, None)]),
         # 2. "WxHxN"   -> count_spec int N: pin exactly the count-N graph. Use
         #    when traffic always sends N items and caching is off.
-        ("864x480x20", [(864, 480, 20)]),
+        ("864x480x20", [(864, 480, 20, None)]),
         # 3. "WxHxN-M" -> count_spec (N, M): warm the contiguous count range
         #    [N, M]. Use when the per-call uncached count varies (mixed
         #    request sizes, or prefix/image caching).
-        ("864x480x1-20", [(864, 480, (1, 20))]),
+        ("864x480x1-20", [(864, 480, (1, 20), None)]),
     ],
 )
 def test_parse_resolutions_count_spec_forms(env_value, expected):
@@ -77,17 +79,17 @@ def test_parse_resolutions_discrete_counts_via_comma():
     # captioning screenshots and count-20 video frames, nothing in between --
     # 2 graphs, not 20.
     assert HPUVisionBucketManager._parse_resolutions("864x480x1,864x480x20") == [
-        (864, 480, 1),
-        (864, 480, 20),
+        (864, 480, 1, None),
+        (864, 480, 20, None),
     ]
 
 
 def test_parse_resolutions_mixed_forms_in_one_env():
     # A single env value may mix all three forms across comma-separated entries.
     assert HPUVisionBucketManager._parse_resolutions("1024x768, 768x1024x5, 640x480x1-4") == [
-        (1024, 768, None),
-        (768, 1024, 5),
-        (640, 480, (1, 4)),
+        (1024, 768, None, None),
+        (768, 1024, 5, None),
+        (640, 480, (1, 4), None),
     ]
 
 
@@ -96,7 +98,7 @@ def test_parse_resolutions_mixed_forms_in_one_env():
     [
         "864x480x20-1",  # hi < lo
         "864x480x0-5",  # lo < 1
-        "864x480x1-2-3",  # malformed range
+        "864x480x1-2-3", "864x480x20x0",  # malformed range
         "864x480x1x2x3",  # too many x-parts
         "864",  # missing height
     ],
@@ -214,9 +216,9 @@ def _warmed_video(runner, width, height, num_frames, **kwargs):
     ("width", "height", "num_frames"),
     [
         # more frames than fit in the context at the model's largest size
-        (864, 480, 8),
+        (864, 480, 8, None),
         # taller than the model's largest height
-        (480, 1080, 4),
+        (480, 1080, 4, None),
     ],
 )
 def test_video_warmup_uses_exact_shape(width, height, num_frames):

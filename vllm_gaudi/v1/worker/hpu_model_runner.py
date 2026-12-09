@@ -7708,6 +7708,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         width: int,
         height: int,
         count_override: int | None = None,
+        frame_override: int | None = None,
         cap_video: bool = False,
     ) -> BatchedTensorInputs:
         """Dummy data for profiling and precompiling multimodal models."""
@@ -7728,7 +7729,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_frames = None
         if modality == 'video':
             mm_config_options = self.model_config.get_multimodal_config().limit_per_prompt.get(modality)
-            if mm_config_options and hasattr(mm_config_options, 'num_frames'):
+            if frame_override is not None and modality == 'video':
+                num_frames = frame_override
+            elif mm_config_options and hasattr(mm_config_options, 'num_frames'):
                 num_frames = mm_config_options.num_frames
 
         # Use the common helper to get dummy inputs with custom dimensions
@@ -7738,7 +7741,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             width=width,
             height=height,
             num_frames=num_frames,
-            cap_video=cap_video,
+            cap_video=cap_video
         )
 
         dummy_mm_item = dummy_mm_inputs["mm_kwargs"][modality][0]
@@ -7811,7 +7814,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # sources and union them:
         #   - VLLM_MULTIMODAL_RESOLUTIONS="1024x768,768x1024" (multi-res)
         #   - limit_mm_per_prompt.<modality>.{width,height}    (single res)
-        explicit_resolutions: list[tuple[int, int, int | tuple[int, int] | None]] = []
+        explicit_resolutions: list[tuple[int, int, int | tuple[int, int] | None, int | None]] = []
         if not is_batch_based:
             explicit_resolutions.extend(getattr(vision_bucket_manager, 'multimodal_resolutions', []))
 
@@ -7823,16 +7826,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     width = getattr(mm_options, 'width', None)
                     height = getattr(mm_options, 'height', None)
                     if width is not None and height is not None:
-                        explicit_resolutions.append((width, height, None))
+                        explicit_resolutions.append((width, height, None, None))
 
         # Non-batch models warm the guessed aspect-ratio shapes (count 1) from
         # vision.py buckets, plus the explicit operator resolutions on top.
         if not is_batch_based:
-            guessed_resolutions: list[tuple[int, int, int | tuple[int, int] | None]] = []
+            guessed_resolutions: list[tuple[int, int, int | tuple[int, int] | None, int | None]] = []
             if len(buckets) > 0:
                 patch_size = int(self.get_patch_size_from_model())
                 guessed_resolutions = [
-                    (w, h, 1) for (w, h) in vision_bucket_manager.bucket_to_image_resolution(patch_size=patch_size)
+                    (w, h, 1, None) for (w, h) in vision_bucket_manager.bucket_to_image_resolution(patch_size=patch_size)
                 ]
             # Dedupe, guessed shapes first.
             warmup_lists = list(dict.fromkeys(guessed_resolutions + explicit_resolutions))
@@ -7873,6 +7876,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             graph_count = 0
             warned_graph_count = False
             for idx in range(len(candidates)):
+                    frame_spec = None
                 counts_to_warm: list[int | None]
                 if is_batch_based:
                     image_args = candidates[idx]
@@ -7881,7 +7885,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     counts_to_warm = [None]
                 else:
                     image_args = None
-                    width, height, count_spec = candidates[idx]
+                    width, height, count_spec, frame_spec = candidates[idx]
                     if isinstance(count_spec, tuple):
                         lo, hi = count_spec
                         counts_to_warm = list(range(lo, min(hi, user_max_count) + 1))
@@ -7915,12 +7919,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # max_model_len, so they keep the upstream capped video. Explicit resolutions are warmed exactly.
                 cap_video = candidates[idx] not in explicit_set
                 for count in counts_to_warm:
-                    batched_dummy_mm_inputs = self._get_mm_dummy_batch(modality,
-                                                                       image_args=image_args,
-                                                                       width=width,
-                                                                       height=height,
-                                                                       count_override=count,
-                                                                       cap_video=cap_video)
+                    batched_dummy_mm_inputs = self._get_mm_dummy_batch(
+                        modality=modality,
+                        image_args=image_args,
+                        width=width,
+                        height=height,
+                        count_override=count,
+                        frame_override=frame_spec,
+                        cap_video=cap_video
+                    )
                     dummy_encoder_outputs = \
                         self.model.embed_multimodal(
                         **batched_dummy_mm_inputs)
