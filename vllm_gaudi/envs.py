@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     VLLM_HPU_TWO_STAGE_TOPK: bool = True
     VLLM_HPU_MIN_PREFILL_CHUNK: str = ""
     VLLM_HPU_COLLECTIVE_MARK_STEP: bool = True
+    VLLM_HPU_CHUNK_REUSE: bool = False
 
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
@@ -159,10 +160,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HPU_MIN_PREFILL_CHUNK":
     lambda: os.environ.get("VLLM_HPU_MIN_PREFILL_CHUNK", ""),
 
-    # Call htorch.core.mark_step before HPU collectives (workaround for
-    # PT_HPU_ENABLE_LAZY_COLLECTIVES); "0" skips it
+    # Call htorch.core.mark_step before HPU collectives (workaround for PT_HPU_ENABLE_LAZY_COLLECTIVES).
     "VLLM_HPU_COLLECTIVE_MARK_STEP":
-    lambda: os.environ.get("VLLM_HPU_COLLECTIVE_MARK_STEP", "1").strip().lower() in ("1", "true"),
+    lambda: os.environ.get("VLLM_HPU_COLLECTIVE_MARK_STEP", "1").lower() in ("1", "true"),
+    "VLLM_HPU_CHUNK_REUSE":
+    lambda: os.environ.get("VLLM_HPU_CHUNK_REUSE", "0").lower() in ("1", "true"),
 }
 
 # end-env-vars-definition
