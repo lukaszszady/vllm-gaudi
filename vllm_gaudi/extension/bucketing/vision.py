@@ -1,4 +1,5 @@
 import os
+import torch
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -103,22 +104,8 @@ class HPUVisionBucketManager:
 
     @staticmethod
     def _parse_resolutions(envvar):
-        """Parse VLLM_MULTIMODAL_RESOLUTIONS into (width, height, count_spec)
-        triples. Item counts are operator-controlled; the runner never
-        enumerates counts on its own -- the operator declares exactly which
-        counts to warm. Three per-entry forms:
-
-          - "WxH"      -> count_spec None: warm ONE graph at count =
-                          user_max_count (the limit-mm-per-prompt ceiling).
-          - "WxHxN"    -> count_spec int N: warm ONLY the count-N graph. Use
-                          when traffic always sends N images and caching is off.
-          - "WxHxN-M"  -> count_spec (N, M): warm the item-count RANGE [N, M]
-                          (clamped to user_max_count). Declare this when the
-                          per-call count varies -- mixed request sizes, or
-                          prefix/image caching making the uncached count land
-                          anywhere in the range. Example: "864x480x1-20".
-
-        Counts are per-call item counts reaching the vision tower, not pixels.
+        """Parse VLLM_MULTIMODAL_RESOLUTIONS into (width, height, count_spec, frame_spec).
+        Forms: WxH, WxHxN, WxHxN-M, WxHxNxf, WxHxN-Mxf.
         """
         if not envvar:
             return []
@@ -128,24 +115,31 @@ class HPUVisionBucketManager:
             if not item:
                 continue
             parts = item.lower().split('x')
-            if len(parts) == 2:
-                w, h = parts
-                resolutions.append((int(w), int(h), None))
-            elif len(parts) == 3:
-                w, h, n = parts
-                if '-' in n:
-                    lo, hi = n.split('-', 1)
+            if len(parts) < 2:
+                raise ValueError(f"Invalid VLLM_MULTIMODAL_RESOLUTIONS entry '{item}'; expected at least 'WxH'")
+
+            w, h = int(parts[0]), int(parts[1])
+            count_spec, frame_spec = None, None
+
+            if len(parts) >= 3:
+                n_part = parts[2]
+                if '-' in n_part:
+                    lo, hi = n_part.split('-', 1)
                     lo_i, hi_i = int(lo), int(hi)
                     if lo_i < 1 or hi_i < lo_i:
-                        raise ValueError(f"Invalid count range '{n}' in "
-                                         f"VLLM_MULTIMODAL_RESOLUTIONS entry '{item}'; "
-                                         "expected 'N-M' with 1 <= N <= M")
-                    resolutions.append((int(w), int(h), (lo_i, hi_i)))
+                        raise ValueError(f"Invalid count range '{n_part}' in '{item}'; expected 1 <= N <= M")
+                    count_spec = (lo_i, hi_i)
                 else:
-                    resolutions.append((int(w), int(h), int(n)))
-            else:
-                raise ValueError(f"Invalid VLLM_MULTIMODAL_RESOLUTIONS entry '{item}'; "
-                                 "expected 'WxH', 'WxHxN', or 'WxHxN-M'")
+                    count_spec = int(n_part)
+
+            if len(parts) == 4:
+                frame_spec = int(parts[3])
+                if frame_spec < 1:
+                    raise ValueError(f"Invalid frame count '{frame_spec}' in '{item}'; expected f >= 1")
+            elif len(parts) > 4:
+                raise ValueError(f"Invalid VLLM_MULTIMODAL_RESOLUTIONS entry '{item}'; too many parts")
+
+            resolutions.append((w, h, count_spec, frame_spec))
         return resolutions
 
     def _get_multimodal_config(self, model_name):
