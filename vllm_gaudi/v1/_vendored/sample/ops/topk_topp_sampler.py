@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Vendored from https://github.com/vllm-project/vllm/blob/b46907cce0/vllm/v1/sample/ops/topk_topp_sampler.py
-# (reduced upstream in aac1b2a4f3, vllm-project/vllm#63373). Local changes: imports retargeted.
+# Vendored from vLLM; local changes: imports retargeted, P10 sampler.
 from subprocess import CalledProcessError
 
 import torch
@@ -310,6 +310,11 @@ class TopKTopPSampler(nn.Module):
             logits_to_return = logits
         elif self.logprobs_mode == "processed_logprobs":
             logits_to_return = logits.log_softmax(dim=-1, dtype=torch.float32)
+        if (
+            self.logprobs_mode not in PROCESSED_LOGPROBS_MODES
+            and not self.use_fp64_gumbel
+        ):
+            return gumbel_sample(logits, generators), logits_to_return
         probs = logits.softmax(dim=-1, dtype=torch.float32)
         return (
             random_sample(probs, generators, self.use_fp64_gumbel),
@@ -605,6 +610,22 @@ def sample_with_exponential_noise(probs: torch.Tensor, q: torch.Tensor) -> torch
         scores = q.reciprocal_()
         scores.mul_(probs)
     return scores.argmax(dim=-1).view(-1)
+
+
+def gumbel_sample(logits: torch.Tensor, generators: dict[int, torch.Generator]) -> torch.Tensor:
+    """Sample from logits without materializing ``softmax(logits)``.
+
+    Draws q exactly as ``random_sample`` of the fp32 softmax would, where the
+    per-row normalizer cancels in the argmax:
+    ``argmax(p / q) == argmax(logits - log(q))``.
+    """
+    q = torch.empty(logits.shape, dtype=torch.float32, device=logits.device)
+    if len(generators) != logits.shape[0]:
+        q.exponential_()
+    if generators:
+        for i, generator in generators.items():
+            q[i].exponential_(generator=generator)
+    return (logits - q.log_()).argmax(dim=-1).view(-1)
 
 
 def random_sample(
