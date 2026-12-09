@@ -7729,7 +7729,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_frames = None
         if modality == 'video':
             mm_config_options = self.model_config.get_multimodal_config().limit_per_prompt.get(modality)
-            if frame_override is not None and modality == 'video':
+            if frame_override is not None:
                 num_frames = frame_override
             elif mm_config_options and hasattr(mm_config_options, 'num_frames'):
                 num_frames = mm_config_options.num_frames
@@ -7741,7 +7741,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             width=width,
             height=height,
             num_frames=num_frames,
-            cap_video=cap_video
+            cap_video=cap_video,
         )
 
         dummy_mm_item = dummy_mm_inputs["mm_kwargs"][modality][0]
@@ -7842,7 +7842,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             if explicit_resolutions:
                 logger.info(
                     "Using explicit multimodal warmup resolutions (width, "
-                    "height, count[None=max|N=pin|(lo,hi)=range]): %s", explicit_resolutions)
+                    "height, count[None=max|N=pin|(lo,hi)=range], frames[None=default|f]): %s", explicit_resolutions)
             elif not warmup_lists:
                 # Native-resolution tower with empty patch-count buckets (e.g.
                 # Gemma4/Kimi/Qwen3.5) and no operator-supplied resolutions:
@@ -7876,7 +7876,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             graph_count = 0
             warned_graph_count = False
             for idx in range(len(candidates)):
-                    frame_spec = None
+                frame_spec = None
                 counts_to_warm: list[int | None]
                 if is_batch_based:
                     image_args = candidates[idx]
@@ -7919,14 +7919,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # max_model_len, so they keep the upstream capped video. Explicit resolutions are warmed exactly.
                 cap_video = candidates[idx] not in explicit_set
                 for count in counts_to_warm:
-                    batched_dummy_mm_inputs = self._get_mm_dummy_batch(
-                        modality=modality,
+                    batched_dummy_mm_inputs = self._get_mm_dummy_batch(modality, 
                         image_args=image_args,
                         width=width,
                         height=height,
                         count_override=count,
                         frame_override=frame_spec,
-                        cap_video=cap_video
+                        cap_video=cap_video,
                     )
                     dummy_encoder_outputs = \
                         self.model.embed_multimodal(

@@ -248,8 +248,3 @@ WARNING hh:mm:ss hpu_model_runner.py:#### Skipping defragmenter warmup, insuffic
 ```
 
 To emit fine-grained debug messages during live defragmentation, not the minimal warm-up swaps only, add `VLLM_DEBUG=defrag` to the environment. This way you will be able to see the number of blocks swapped and post-compaction statistics.
-
-
-For video modalities, a frame count suffix `xf` can be optionally appended to the resolution (e.g., `WxHxNxf` or `WxHxN-Mxf`). This allows precompiling the video encoder for a specific number of frames `f` instead of the default, preventing recompilation when real requests use different frame counts.
-
-Example: `VLLM_MULTIMODAL_RESOLUTIONS=864x480x1-20x16` warms the resolution 864x480 for item counts 1-20, all with exactly 16 frames.

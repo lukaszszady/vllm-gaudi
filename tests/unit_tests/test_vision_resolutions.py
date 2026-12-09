@@ -33,7 +33,7 @@ from vllm_gaudi.v1.worker.hpu_model_runner import HPUModelRunner
     ("env_value", "expected"),
     [
         ("", []),
-        # Each entry is a (width, height, count_spec) triple. The count_spec
+        # Each entry is a 4-tuple (width, height, count_spec, frames). The count_spec
         # is how the operator declares which vision-tower item counts warmup
         # compiles graphs for; the runner never enumerates counts on its own.
         ("1024x768", [(1024, 768, None, None)]),
@@ -98,7 +98,8 @@ def test_parse_resolutions_mixed_forms_in_one_env():
     [
         "864x480x20-1",  # hi < lo
         "864x480x0-5",  # lo < 1
-        "864x480x1-2-3", "864x480x20x0",  # malformed range
+        "864x480x1-2-3",
+        "864x480x20x0",  # f < 1, "864x480x20x0",  # malformed range
         "864x480x1x2x3",  # too many x-parts
         "864",  # missing height
     ],
@@ -216,9 +217,9 @@ def _warmed_video(runner, width, height, num_frames, **kwargs):
     ("width", "height", "num_frames"),
     [
         # more frames than fit in the context at the model's largest size
-        (864, 480, 8, None),
+        (864, 480, 8),
         # taller than the model's largest height
-        (480, 1080, 4, None),
+        (480, 1080, 4),
     ],
 )
 def test_video_warmup_uses_exact_shape(width, height, num_frames):

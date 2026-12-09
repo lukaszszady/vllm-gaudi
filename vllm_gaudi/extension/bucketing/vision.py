@@ -102,10 +102,20 @@ class HPUVisionBucketManager:
 
         self.multimodal_resolutions = self._parse_resolutions(os.environ.get('VLLM_MULTIMODAL_RESOLUTIONS', ""))
 
-    @staticmethod
+        @staticmethod
     def _parse_resolutions(envvar):
-        """Parse VLLM_MULTIMODAL_RESOLUTIONS into (width, height, count_spec, frame_spec).
-        Forms: WxH, WxHxN, WxHxN-M, WxHxNxf, WxHxN-Mxf.
+        """        """Parse VLLM_MULTIMODAL_RESOLUTIONS into (width, height, count_spec, frame_spec)
+        triples. Item counts are operator-controlled; the runner never
+        enumerates counts on its own -- the operator declares exactly which
+        counts to warm. Three per-entry forms:
+
+          - "WxH"      -> count_spec None: warm ONE graph at count =
+                          user_max_count (the limit-mm-per-prompt ceiling).
+          - "WxHxN"    -> count_spec int N: warm ONLY the count-N graph. Use
+                          when traffic always sends N images and caching is off.
+          - "WxHxN-M"  -> count_spec (N, M): warm the item-count RANGE [N, M]
+
+        Optional suffix `xf` specifies video frame count (e.g., WxHxNxf, WxHxN-Mxf).
         """
         if not envvar:
             return []
