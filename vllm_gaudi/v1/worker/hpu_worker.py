@@ -41,6 +41,8 @@ from vllm_gaudi.kimi_k3_gate import is_kimi_k3_vllm_config
 from vllm_gaudi.v1.worker.hpu_affinity import apply_affinity, bind_mode
 from vllm_gaudi.v1.worker.hpu_model_runner import (HPUModelRunner, _GDN_MAMBA_TYPES, _rebind_moe_expert_weights)
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
+from vllm_gaudi.v1.sample import l4_dist_sample
+l4_dist_sample.install()
 
 from vllm_gaudi.extension.logger import logger as init_logger
 
