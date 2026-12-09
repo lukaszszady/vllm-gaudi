@@ -159,10 +159,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HPU_MIN_PREFILL_CHUNK":
     lambda: os.environ.get("VLLM_HPU_MIN_PREFILL_CHUNK", ""),
 
-    # Call htorch.core.mark_step before HPU collectives (workaround for
-    # PT_HPU_ENABLE_LAZY_COLLECTIVES); "0" skips it
+    # Call htorch.core.mark_step before HPU collectives (workaround for PT_HPU_ENABLE_LAZY_COLLECTIVES).
     "VLLM_HPU_COLLECTIVE_MARK_STEP":
-    lambda: os.environ.get("VLLM_HPU_COLLECTIVE_MARK_STEP", "1").strip().lower() in ("1", "true"),
+    lambda: os.environ.get("VLLM_HPU_COLLECTIVE_MARK_STEP", "1").lower() in ("1", "true"),
 }
 
 # end-env-vars-definition
