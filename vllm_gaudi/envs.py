@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     VLLM_HPU_TWO_STAGE_TOPK: bool = True
     VLLM_HPU_MIN_PREFILL_CHUNK: str = ""
     VLLM_HPU_COLLECTIVE_MARK_STEP: bool = True
+    VLLM_HPU_CHUNK_REUSE: bool
 
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
@@ -121,6 +122,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Stack the per-expert FP8 MoE weights of INC-converted models into one buffer per kind.
     "VLLM_HPU_MOE_STACKED_WEIGHTS":
     lambda: os.environ.get("VLLM_HPU_MOE_STACKED_WEIGHTS", "0").lower() in ("1", "true"),
+    'VLLM_HPU_CHUNK_REUSE':
+    lambda: os.environ.get('VLLM_HPU_CHUNK_REUSE', 'false').lower() in ('1', 'true'),
 
     # Use the compact recurrent-state (conv/ssm) layout for gated delta net
     # models. The model runner auto-detects and sets this during init, so read

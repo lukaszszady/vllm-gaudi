@@ -4479,126 +4479,39 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     block_size=decode_block_size,
                     force_non_contiguous=True)
 
-        if self.model_has_chunked_attention:
-            chunk_size_in_blocks = (self.model.model.config.text_config.attention_chunk_size // decode_block_size)
-            seq_lens_block = [len(block_table) for block_table in block_tables_list]
-            num_seq_chunks = [math.ceil(sl / chunk_size_in_blocks) - 1 for sl in seq_lens_block]
-            block_tables_chunk = [
-                block_table[num_seq_chunks[i] * chunk_size_in_blocks:]
-                for i, block_table in enumerate(block_tables_list)
-            ]
-            chunked_block_list, chunked_block_groups, chunked_block_usage = \
-                self.get_habana_paged_attn_buffers(
-                    block_tables_chunk, slot_mapping.tolist(),
-                    padded_batch_size * num_tokens,
-                    block_size=decode_block_size)
-
-        if self.num_mamba_like_layers > 0:
-            mamba_block_size = self.cache_config.mamba_block_size
-            (block_idx_last_computed_token_cpu,
-             block_idx_first_scheduled_token_cpu,
-             block_idx_last_scheduled_token_cpu) = \
-                compute_prefix_caching_block_indices(
-                    num_decodes,
-                    context_lens,
-                    num_scheduled_tokens,
-                    mamba_block_size
-                )
-
-            req_indices = list(range(num_decodes))
-            spec_window_cols = None
-            if self._mamba_spec_decode and self.use_prefix_caching and scheduler_output is not None:
-                # The conv window is read from the first slot of the previous
-                # step and written to the first slot of this one.
-                spec_window_cols = self._mamba_spec_window_cols(req_indices, context_lens, num_scheduled_tokens)
-                load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, spec_window_cols[0],
-                                                                       padded_batch_size, self._mamba_spec_group_ids)
-                store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, spec_window_cols[1],
-                                                                        padded_batch_size, self._mamba_spec_group_ids)
-            elif self.use_prefix_caching:
-                load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, block_idx_last_computed_token_cpu,
-                                                                       padded_batch_size)
-                store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, block_idx_last_scheduled_token_cpu,
-                                                                        padded_batch_size)
-            else:
-                zeros = [0] * len(req_indices)
-                load_state_indices_cpu = store_state_indices_cpu = \
-                    self.prepare_mamba_state_idxs(req_indices, zeros, padded_batch_size)
-
-            if self._mamba_spec_decode and num_tokens > 1:
-                # Attention infers the batch of flattened queries from
-                # seq_lens_tensor, and with spec decode every token is its own
-                # decode row (1 for a real token, 0 for padding).
-                seq_lens_cpu = (torch.arange(num_tokens)[None, :]
-                                < torch.tensor(num_tokens_per_req)[:, None]).to(torch.int32).flatten()
-                if self.pin_memory:
-                    seq_lens_cpu = seq_lens_cpu.pin_memory()
-            else:
-                seq_lens_cpu = torch.tensor(num_tokens_per_req,
-                                            dtype=torch.int32,
-                                            device='cpu',
-                                            pin_memory=self.pin_memory)
-
-            query_start_loc_p_cpu = torch.zeros(len(seq_lens_cpu) + 1,
-                                                dtype=torch.int32,
-                                                device='cpu',
-                                                pin_memory=self.pin_memory)
-            query_start_loc_p_cpu[1:] = torch.cumsum(seq_lens_cpu.clone().to(dtype=torch.int32), dim=0)
-
-            seq_lens_tensor = async_h2d_copy(seq_lens_cpu, device=self.device)
-            load_indices_tensor = async_h2d_copy(load_state_indices_cpu, device=self.device)
-            store_indices_tensor = async_h2d_copy(store_state_indices_cpu, device=self.device)
-            query_start_loc_p = async_h2d_copy(query_start_loc_p_cpu, dtype=torch.int32)
-
-            mamba_spec_load_indices = mamba_spec_store_indices = mamba_spec_conv_offsets = None
-            if self._mamba_spec_decode:
-                spec_load_cpu, spec_store_cpu, spec_conv_offsets_cpu = \
-                    self._prepare_mamba_spec_decode_idxs(req_indices, padded_batch_size, num_tokens, spec_window_cols)
-                mamba_spec_load_indices = async_h2d_copy(spec_load_cpu, device=self.device)
-                mamba_spec_store_indices = async_h2d_copy(spec_store_cpu, device=self.device)
-                mamba_spec_conv_offsets = async_h2d_copy(spec_conv_offsets_cpu, device=self.device)
-                if async_spec_shift:
-                    mamba_spec_load_indices, mamba_spec_conv_offsets = self._async_mamba_spec_load_idxs(
-                        req_indices, padded_batch_size, resume_valid_prev,
-                        spec_window_cols[0] if spec_window_cols is not None else None)
-
-        else:
-            seq_lens_tensor = None
-            load_indices_tensor = None
-            store_indices_tensor = None
-            query_start_loc_p = None
-            mamba_spec_load_indices = mamba_spec_store_indices = mamba_spec_conv_offsets = None
-
-        # CPU<>HPU sync *should not* happen here.
+        chunk_reuse = gaudi_envs.VLLM_HPU_CHUNK_REUSE and not any(num_seq_chunks) and not async_spec_shift
         block_list_device = async_h2d_copy(block_list, device=self.device)
         block_usage_device = async_h2d_copy(block_usage, device=self.device)
         block_groups_device = async_h2d_copy(block_groups, device=self.device)
-        if not h2d_staged:
-            slot_mapping_device = async_h2d_copy(slot_mapping, device=self.device)
-        if async_spec_shift:
-            block_usage_device, block_groups_device = self._shift_paged_attn_buffers(
-                block_usage_device, block_groups_device, async_h2d_copy(block_ends[0], device=self.device), delta_rows,
-                decode_block_size)
-            # Gaudi has no int64 gather; slots fit in int32.
-            slot_variants_cpu = torch.stack(slot_variants)
-            assert int(slot_variants_cpu.max()) < 2**31
-            slot_variants_device = async_h2d_copy(slot_variants_cpu.to(torch.int32), device=self.device)
-            slot_mapping_device = slot_variants_device.view(len(slot_variants), -1).gather(
-                0,
-                delta_rows.to(torch.long).view(1, -1)).view(slot_mapping_device.shape).to(slot_mapping_device.dtype)
         window_block_list_device = async_h2d_copy(window_block_list,
                                                   device=self.device) if self.interleaved_sliding_window else None
         window_block_usage_device = async_h2d_copy(window_block_usage,
                                                    device=self.device) if self.interleaved_sliding_window else None
         window_block_groups_device = async_h2d_copy(window_block_groups,
                                                     device=self.device) if self.interleaved_sliding_window else None
-        chunked_block_list_device = async_h2d_copy(chunked_block_list,
-                                                   device=self.device) if self.model_has_chunked_attention else None
-        chunked_block_usage_device = async_h2d_copy(chunked_block_usage,
-                                                    device=self.device) if self.model_has_chunked_attention else None
-        chunked_block_groups_device = async_h2d_copy(chunked_block_groups,
-                                                     device=self.device) if self.model_has_chunked_attention else None
-
+        if self.model_has_chunked_attention:
+            if chunk_reuse:
+                chunked_block_list, chunked_block_groups, chunked_block_usage = block_list, block_groups, block_usage
+                chunked_block_list_device = None
+                chunked_block_usage_device = None
+                chunked_block_groups_device = None
+            else:
+                block_tables_chunk = [
+                    block_table[num_seq_chunks[i] * chunk_size_in_blocks:]
+                    for i, block_table in enumerate(block_tables_list)
+                ]
+                chunked_block_list, chunked_block_groups, chunked_block_usage = self.get_habana_paged_attn_buffers(
+                    block_tables_chunk,
+                    slot_mapping.tolist(),
+                    padded_batch_size * num_tokens,
+                    block_size=decode_block_size)
+                chunked_block_list_device = async_h2d_copy(chunked_block_list, device=self.device)
+                chunked_block_usage_device = async_h2d_copy(chunked_block_usage, device=self.device)
+                chunked_block_groups_device = async_h2d_copy(chunked_block_groups, device=self.device)
+        else:
+            chunked_block_list_device = None
+            chunked_block_usage_device = None
+            chunked_block_groups_device = None
         if not sync_packed:
             token_ids_device = async_h2d_copy(token_ids, device=self.device)
         # when DP also enabled, some DP ranks will exeucte dummy run with empty
@@ -9526,7 +9439,7 @@ class HPUAttentionMetadataProcessor:
                                                                           attention_chunk_size, device, dtype)
         else:
             attn_metadata = self._set_block_mapping(attn_metadata, batch_size, device, dtype)
-            if model_has_chunked_attention:
+            if model_has_chunked_attention and attn_metadata.chunked_block_usage is not None:
                 attn_metadata = self._set_block_mapping(attn_metadata,
                                                         batch_size,
                                                         device,
