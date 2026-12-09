@@ -15,6 +15,7 @@ import vllm_gaudi.envs as gaudi_envs
 from vllm_gaudi.v1.worker.hpu_dp_utils import get_hpu_dp_metadata
 
 _COLLECTIVE_MARK_STEP = gaudi_envs.VLLM_HPU_COLLECTIVE_MARK_STEP
+_ONESHOT_AR_MAX_BYTES = gaudi_envs.VLLM_HPU_ONESHOT_AR_MAX_BYTES
 
 
 def _compile_on_one_rank() -> bool:
@@ -62,6 +63,23 @@ class HpuCommunicator(DeviceCommunicatorBase):
         # (which is required for tensor parallel HPUGraph inference)
         if _COLLECTIVE_MARK_STEP:
             htorch.core.mark_step()
+
+        # One-shot all-reduce: replace reduce-scatter + all-gather with all-gather + local sum
+        if not torch.compiler.is_compiling() and _ONESHOT_AR_MAX_BYTES > 0 and self.world_size > 1:
+            size_bytes = input_.numel() * input_.element_size()
+            if size_bytes <= _ONESHOT_AR_MAX_BYTES:
+                dtype, device = input_.dtype, input_.device
+                # Use concatenated layout for Gloo/HPU compatibility
+                out = torch.empty((self.world_size * input_.numel(), ), dtype=dtype, device=device)
+                dist.all_gather_into_tensor(out, input_.contiguous().view(-1), group=self.device_group)
+                out = out.view(self.world_size, *input_.shape)
+
+                acc_dtype = torch.float32 if dtype.is_floating_point else None
+                result = out.sum(dim=0, dtype=acc_dtype).to(dtype) if acc_dtype else out.sum(dim=0)
+
+                input_.copy_(result)
+                return input_
+
         if torch.compiler.is_compiling() and self.device_group_name is not None:
             # Emit the ops dynamo would remap dist.all_reduce to, but skip the remap itself: it inlines
             # _functional_collectives, whose group resolution reads compile_on_one_rank from a ConfigModule
