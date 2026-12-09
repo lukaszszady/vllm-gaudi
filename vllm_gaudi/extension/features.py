@@ -136,6 +136,7 @@ def get_features():
               All(ModelType('nemotron_h'), Disabled('use_contiguous_pa')),
               env_var='VLLM_HPU_ASYNC_SPEC_DECODE',
               env_var_type=boolean),
+        Value('l4_readonly', False, env_var='VLLM_L4_READONLY', env_var_type=boolean),
         Value('track_graph_compilation', False, env_var='PT_HPU_METRICS_GC_DETAILS', env_var_type=boolean),
         Value('per_token_kv_scaling_support',
               All(VersionRange(">=1.24.0.350"), MinPackageVersion("neural_compressor_pt", "3.7")),

@@ -5447,6 +5447,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         warmup_mode: bool = False,
     ) -> ModelRunnerOutput | None:
 
+        if not warmup_mode:
+            from vllm_gaudi.extension import l4_readonly
+            l4_readonly.maybe_report(self.model, self.kv_caches)
+
         self.run_defragmenter(scheduler_output, warmup_mode)
 
         batch_changed = self._update_states(scheduler_output)
