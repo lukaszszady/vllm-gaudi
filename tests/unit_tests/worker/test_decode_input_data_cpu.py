@@ -22,23 +22,32 @@ except ImportError:
 
 
 def _install_habana_cpu_stub():
+    """Stub the habana_frameworks modules the runner imports at module scope
+    so it can be loaded on a host without a Gaudi stack. Attribute access on a
+    stub raises, so any accidental device-side use fails loudly."""
     if _HAS_HPU_STACK:
         return
 
+    def _getter(mod_name):
+
+        def _attr(name):
+            raise AttributeError(f"habana stub {mod_name}.{name} is not available on this host")
+
+        return _attr
+
     def _ensure(name):
-        if name not in sys.modules:
-            mod = types.ModuleType(name)
-            mod.__path__ = []
-
-            def _attr(n):
-                raise AttributeError(f"habana stub {name}.{n} is not available on this host")
-
-            mod.__dict__["__getattr__"] = _attr
-            sys.modules[name] = mod
-            parent, _, child = name.rpartition(".")
-            if parent:
-                _ensure(parent)
-        return sys.modules[name]
+        if name in sys.modules:
+            return sys.modules[name]
+        mod = types.ModuleType(name)
+        mod.__path__ = []
+        mod.__dict__["__getattr__"] = _getter(name)
+        sys.modules[name] = mod
+        parent, _, child = name.rpartition(".")
+        if parent:
+            _ensure(parent)
+            if not hasattr(sys.modules[parent], child):
+                setattr(sys.modules[parent], child, mod)
+        return mod
 
     for name in [
             "habana_frameworks", "habana_frameworks.torch", "habana_frameworks.torch.core",
@@ -50,7 +59,7 @@ def _install_habana_cpu_stub():
             "habana_frameworks.kernels", "habana_frameworks.utils"
     ]:
         _ensure(name)
-
+    # re-expose torch through the habana alias modules so 'from habana_frameworks.torch import torch' works
     ht = _ensure("habana_frameworks.torch")
     ht.torch = torch
     for k, v in torch.__dict__.items():
@@ -61,12 +70,11 @@ def _install_habana_cpu_stub():
     _ensure("habana_frameworks.torch.utils.experimental")._get_device_type = lambda: 0
     _ensure("habana_frameworks.torch.utils.experimental").synDeviceType = SimpleNamespace(synDeviceGaudi2=2,
                                                                                           synDeviceGaudi3=3)
-
     if not hasattr(torch, "hpu"):
         hpu = types.ModuleType("torch.hpu")
-        hpu.Stream = type("S", (), {})
-        hpu.Event = type("E", (), {})
-        hpu.current_stream = lambda *a, **k: SimpleNamespace()
+        hpu.Stream = type("Stream", (), {})
+        hpu.Event = type("Event", (), {})
+        hpu.current_stream = lambda *a, **k: types.SimpleNamespace()
         hpu.is_available = lambda: False
         torch.hpu = hpu
 
