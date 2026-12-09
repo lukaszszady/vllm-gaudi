@@ -1639,8 +1639,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                          device="cpu",
                                          pin_memory=self.pin_memory)
         self.positions_np = self.positions_cpu.numpy()
-        # Pinned staging for the packed decode H2D; two slots so a refill cannot
-        # race the in-flight transfer of the previous step
+        # Pinned staging for packed decode H2D; two slots to avoid refill race
         self._decode_packed_cpu = [
             torch.zeros(2 * self.max_num_tokens, dtype=torch.int64, device="cpu", pin_memory=self.pin_memory)
             for _ in range(2)
@@ -4552,10 +4551,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         logits_indices[:num_decodes] = query_start_loc_cpu[1:num_decodes + 1] - 1
 
         rows = padded_batch_size * num_tokens
-        # async: token_ids is rewritten on device; two slots need max_concurrent_batches <= 2
+        # Two slots for packed decode H2D if max_concurrent_batches <= 2
         h2d_staged = (positions.dtype == torch.int32 and not self.uses_mrope and rows <= self.max_num_tokens
-                      and not self.use_async_spec_decode
-                      and (not self.use_async_scheduling or self.vllm_config.max_concurrent_batches <= 2))
+                      and not self.use_async_spec_decode and (self.vllm_config.max_concurrent_batches <= 2))
         sync_packed = h2d_staged and not self.use_async_scheduling
         if h2d_staged:
             # int32 words: slots [0,rows), positions [rows,2rows), token_ids [2rows,3rows) sync only
