@@ -46,7 +46,6 @@ def _make_logits(dtype: torch.dtype, batch: int = 8, vocab: int = 1024):
 def test_gumbel_sample_matches_softmax_random_sample():
     m = _load_module()
     batch, vocab = 8, 1024
-    assert batch >= 4 and vocab >= 1000
     for dtype in (torch.float32, torch.bfloat16):
         logits = _make_logits(dtype, batch, vocab)
 

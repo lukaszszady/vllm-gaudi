@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stack the per-expert FP8 MoE weights of an INC-converted model to cut the
-graph inputs of the fused-MoE op.
-
-INC passes one weight tensor per expert; here the weights of each kind are
-one buffer unbound inside the graph. The memory is the same and the scale
-lists stay as INC made them. Enabled with VLLM_HPU_MOE_STACKED_WEIGHTS=1
-(default off).
-"""
+graph inputs of the fused-MoE op. Enabled with VLLM_HPU_MOE_STACKED_WEIGHTS=1."""
 import habana_frameworks.torch as htorch
 
 import torch
@@ -60,8 +54,7 @@ class StackedFp8MoE(torch.nn.Module):
 def _eligible(op) -> bool:
     """Static-scale, bias-free, single-slice INC MoE op in quantize mode."""
     return (type(op).__name__ == "PatchedVllmMixtureOfExpertsOp" and not getattr(op, "is_dynamic_quantization", False)
-            and getattr(op, "bias", None) is None and getattr(op.orig_mod, "moe_n_slice", 1) == 1
-            and all(hasattr(op, a) for a in ("quant_input", "dynamic_moe_op", "scale_input", "scale_intermediate")))
+            and getattr(op, "bias", None) is None and getattr(op.orig_mod, "moe_n_slice", 1) == 1)
 
 
 def install(model: torch.nn.Module) -> int:
