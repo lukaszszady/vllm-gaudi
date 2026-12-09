@@ -4479,19 +4479,24 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     block_size=decode_block_size,
                     force_non_contiguous=True)
 
+        chunk_reuse = False
         if self.model_has_chunked_attention:
             chunk_size_in_blocks = (self.model.model.config.text_config.attention_chunk_size // decode_block_size)
             seq_lens_block = [len(block_table) for block_table in block_tables_list]
             num_seq_chunks = [math.ceil(sl / chunk_size_in_blocks) - 1 for sl in seq_lens_block]
-            block_tables_chunk = [
-                block_table[num_seq_chunks[i] * chunk_size_in_blocks:]
-                for i, block_table in enumerate(block_tables_list)
-            ]
-            chunked_block_list, chunked_block_groups, chunked_block_usage = \
-                self.get_habana_paged_attn_buffers(
-                    block_tables_chunk, slot_mapping.tolist(),
-                    padded_batch_size * num_tokens,
-                    block_size=decode_block_size)
+            chunk_reuse = gaudi_envs.VLLM_HPU_CHUNK_REUSE and not any(num_seq_chunks) and not async_spec_shift
+            if chunk_reuse:
+                chunked_block_list, chunked_block_groups, chunked_block_usage = block_list, block_groups, block_usage
+            else:
+                block_tables_chunk = [
+                    block_table[num_seq_chunks[i] * chunk_size_in_blocks:]
+                    for i, block_table in enumerate(block_tables_list)
+                ]
+                chunked_block_list, chunked_block_groups, chunked_block_usage = \
+                    self.get_habana_paged_attn_buffers(
+                        block_tables_chunk, slot_mapping.tolist(),
+                        padded_batch_size * num_tokens,
+                        block_size=decode_block_size)
 
         if self.num_mamba_like_layers > 0:
             mamba_block_size = self.cache_config.mamba_block_size
@@ -4592,12 +4597,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                    device=self.device) if self.interleaved_sliding_window else None
         window_block_groups_device = async_h2d_copy(window_block_groups,
                                                     device=self.device) if self.interleaved_sliding_window else None
-        chunked_block_list_device = async_h2d_copy(chunked_block_list,
-                                                   device=self.device) if self.model_has_chunked_attention else None
-        chunked_block_usage_device = async_h2d_copy(chunked_block_usage,
-                                                    device=self.device) if self.model_has_chunked_attention else None
-        chunked_block_groups_device = async_h2d_copy(chunked_block_groups,
-                                                     device=self.device) if self.model_has_chunked_attention else None
+        if chunk_reuse:
+            chunked_block_list_device = None
+            chunked_block_usage_device = None
+            chunked_block_groups_device = None
+        else:
+            chunked_block_list_device = async_h2d_copy(chunked_block_list,
+                                                       device=self.device) if self.model_has_chunked_attention else None
+            chunked_block_usage_device = async_h2d_copy(
+                chunked_block_usage, device=self.device) if self.model_has_chunked_attention else None
+            chunked_block_groups_device = async_h2d_copy(
+                chunked_block_groups, device=self.device) if self.model_has_chunked_attention else None
 
         if not sync_packed:
             token_ids_device = async_h2d_copy(token_ids, device=self.device)
@@ -9526,7 +9536,7 @@ class HPUAttentionMetadataProcessor:
                                                                           attention_chunk_size, device, dtype)
         else:
             attn_metadata = self._set_block_mapping(attn_metadata, batch_size, device, dtype)
-            if model_has_chunked_attention:
+            if model_has_chunked_attention and attn_metadata.chunked_block_usage is not None:
                 attn_metadata = self._set_block_mapping(attn_metadata,
                                                         batch_size,
                                                         device,
