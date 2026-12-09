@@ -9409,17 +9409,20 @@ class HPUAttentionMetadataProcessor:
         max_context_len = (block_list.size(-1) // batch_size if block_list is not None else 0)
         block_size = getattr(prefill_metadata, "block_size", self.block_size)
         max_context_len = max_context_len * block_size
-        past_mask = torch.arange(0, max_context_len, dtype=torch.int32, device=device)
-        past_mask = (past_mask.view(1, -1).expand(batch_size, -1).ge(context_lens_t.view(-1, 1)).view(
-            batch_size, 1, -1).expand(batch_size, seq_len, -1).view(batch_size, 1, seq_len, -1))
+        # Memory optimization: past_small [B, 1, 1, ctx]
+        past_small = torch.arange(0, max_context_len, dtype=torch.int32, device=device)
+        past_small = (past_small.view(1, -1).expand(batch_size, -1).ge(context_lens_t.view(-1, 1)).view(
+            batch_size, 1, 1, -1))
 
         len_mask = (torch.arange(0, seq_len, device=device, dtype=torch.int32).view(1, seq_len).ge(
             seq_lens_t.unsqueeze(-1)).view(batch_size, 1, 1, seq_len))
         causal_mask = torch.triu(torch.ones((batch_size, 1, seq_len, seq_len), device=device, dtype=torch.bool),
                                  diagonal=1)
-        mask = causal_mask.logical_or(len_mask)
-        mask = torch.concat((past_mask, mask), dim=-1)
-        attn_bias = (torch.zeros_like(mask, dtype=dtype).masked_fill_(mask, -math.inf))
+        mask_small = causal_mask.logical_or(len_mask)
+
+        attn_bias = torch.zeros((batch_size, 1, seq_len, max_context_len + seq_len), dtype=dtype, device=device)
+        attn_bias[..., :max_context_len].masked_fill_(past_small, -math.inf)
+        attn_bias[..., max_context_len:].masked_fill_(mask_small, -math.inf)
         attn_metadata = custom_tuple_replace(prefill_metadata, "TrimmedAttentionMetadata", attn_bias=attn_bias)
         return attn_metadata
 
@@ -9527,9 +9530,11 @@ class HPUAttentionMetadataProcessor:
             #     seq_lens_t.unsqueeze(-1)).view(batch_size, 1, 1, seq_len))
             # causal_mask = causal_mask.logical_and(len_mask)
 
-            mask = torch.concat((past_mask, causal_mask), dim=-1)
-            attn_bias = torch.where(mask, torch.tensor(0.0, dtype=dtype, device=device),
-                                    torch.tensor(float('-inf'), dtype=dtype, device=device))
+            # Memory optimization: fill preallocated bias slice-wise
+            attn_bias = torch.full((batch_size, 1, seq_len, max_context_len + seq_len),
+                                   fill_value=float('-inf'), dtype=dtype, device=device)
+            attn_bias[..., :max_context_len].masked_fill_(past_mask, 0.0)
+            attn_bias[..., max_context_len:].masked_fill_(causal_mask, 0.0)
         elif image_seg_ids is None:
             # CAUSAL MASK without removing padding (CAUSAL+sliding window)
             # removing padding cause accuracy issue for images input
@@ -9600,9 +9605,11 @@ class HPUAttentionMetadataProcessor:
             causal_mask = causal_mask & same_chunk_mask
             causal_mask = causal_mask.unsqueeze(0).unsqueeze(0).expand(batch_size, 1, seq_len, seq_len)
 
-            mask = torch.concat((past_mask, causal_mask), dim=-1)
-            attn_bias = torch.where(mask, torch.tensor(0.0, dtype=dtype, device=device),
-                                    torch.tensor(float('-inf'), dtype=dtype, device=device))
+            # Memory optimization: fill preallocated bias slice-wise
+            attn_bias = torch.full((batch_size, 1, seq_len, max_context_len + seq_len),
+                                   fill_value=float('-inf'), dtype=dtype, device=device)
+            attn_bias[..., :max_context_len].masked_fill_(past_mask, 0.0)
+            attn_bias[..., max_context_len:].masked_fill_(causal_mask, 0.0)
         else:
             tensor = torch.full((batch_size, 1, seq_len, seq_len), device=device, dtype=dtype, fill_value=1)
             mask = torch.tril(tensor, diagonal=shift)
