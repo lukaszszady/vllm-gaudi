@@ -4,9 +4,7 @@ from typing import Optional
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
-
-from vllm.distributed.device_communicators.base_device_communicator \
-    import DeviceCommunicatorBase
+from vllm.distributed.device_communicators.base_device_communicator     import DeviceCommunicatorBase
 from vllm.distributed.parallel_state import GroupCoordinator, get_dp_group, get_tp_group, get_ep_group
 
 import habana_frameworks.torch as htorch  # noqa: F401
@@ -15,6 +13,31 @@ import vllm_gaudi.envs as gaudi_envs
 from vllm_gaudi.v1.worker.hpu_dp_utils import get_hpu_dp_metadata
 
 _COLLECTIVE_MARK_STEP = gaudi_envs.VLLM_HPU_COLLECTIVE_MARK_STEP
+_ONESHOT_AR_MAX_BYTES = gaudi_envs.VLLM_HPU_ONESHOT_AR_MAX_BYTES
+
+
+def _oneshot_all_reduce(input_: torch.Tensor, world_size: int, group: ProcessGroup) -> torch.Tensor:
+    # Flatten for all-gather
+    flat_input = input_.flatten()
+    # Output buffer for all-gather
+    gathered = torch.empty(flat_input.numel() * world_size, dtype=flat_input.dtype, device=flat_input.device)
+    dist.all_gather_into_tensor(gathered, flat_input, group=group)
+    
+    # Reshape to (world_size, ...)
+    gathered = gathered.reshape(world_size, -1)
+    
+    # For floating point, use fp32 sum to reduce error
+    if flat_input.is_floating_point():
+        # Sum across ranks in fp32
+        summed = gathered.to(torch.float32).sum(dim=0)
+        # Cast back to original dtype and copy in-place
+        input_.copy_(summed.to(flat_input.dtype).reshape(input_.shape))
+    else:
+        # Exact sum for integers
+        summed = gathered.sum(dim=0)
+        input_.copy_(summed.reshape(input_.shape))
+    
+    return input_
 
 
 def _compile_on_one_rank() -> bool:
@@ -33,17 +56,11 @@ class HpuCommunicator(DeviceCommunicatorBase):
                  device_group: Optional[ProcessGroup] = None,
                  unique_name: str = "",
                  **kwargs):
-        # Forward any extra keyword arguments (e.g. ``global_ranks``,
-        # ``global_world_size``, ``use_all2all``) to the upstream base
-        # constructor. Upstream repeatedly churns this signature, so we
-        # capture the trailing params via ``**kwargs`` rather than pinning a
-        # fixed list that breaks whenever vLLM adds or removes one.
         super().__init__(cpu_group, device, device_group, unique_name, **kwargs)
 
         self.dp_group: Optional[GroupCoordinator] = None
         self.dp_rank = 0
         self.dp_world_size = 1
-        # assume EP is enabled along with DP
         if "ep" in unique_name:
             self.dp_group = get_dp_group()
             self.dp_rank = self.dp_group.rank_in_group
@@ -51,22 +68,15 @@ class HpuCommunicator(DeviceCommunicatorBase):
             self.tp_group = get_tp_group()
         self.world_size = dist.get_world_size(group=self.cpu_group)
         self.rank = dist.get_rank(group=self.cpu_group)
-        # Resolved once here so that compiled all_reduce can pass a plain str to the functional op. Left unset
-        # under compile_on_one_rank, which needs the live ProcessGroup so each rank resolves its own group.
         self.device_group_name = (self.device_group.group_name
                                   if self.device_group is not None and not _compile_on_one_rank() else None)
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
-        # FIXME(kzawora): this is a workaround for a bug in Habana PT bridge
-        # occurring when PT_HPU_ENABLE_LAZY_COLLECTIVES=true env var is used
-        # (which is required for tensor parallel HPUGraph inference)
         if _COLLECTIVE_MARK_STEP:
             htorch.core.mark_step()
+        if _ONESHOT_AR_MAX_BYTES > 0 and not torch.compiler.is_compiling() and input_.numel() * input_.element_size() <= _ONESHOT_AR_MAX_BYTES:
+            return _oneshot_all_reduce(input_, self.world_size, self.device_group)
         if torch.compiler.is_compiling() and self.device_group_name is not None:
-            # Emit the ops dynamo would remap dist.all_reduce to, but skip the remap itself: it inlines
-            # _functional_collectives, whose group resolution reads compile_on_one_rank from a ConfigModule
-            # (torch.distributed.config, or torch.compiler.config on newer torch) and so bakes a slow config
-            # guard into every cache entry holding an all_reduce.
             reduced = torch.ops._c10d_functional.all_reduce(input_, "sum", self.device_group_name)
             input_.copy_(torch.ops._c10d_functional.wait_tensor(reduced))
             return input_
@@ -76,20 +86,13 @@ class HpuCommunicator(DeviceCommunicatorBase):
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         world_size = self.world_size
         if dim < 0:
-            # Convert negative dim to positive.
             dim += input_.dim()
         input_size = input_.size()
-        # Allocate output tensor.
-        # NOTE: we have to use concat-style all-gather here,
-        # stack-style all-gather has compatibility issues with
-        # torch.compile . see https://github.com/pytorch/pytorch/issues/138795
         output_size = (input_size[0] * world_size, ) + input_size[1:]
         output_tensor = torch.empty(output_size, dtype=input_.dtype, device=input_.device)
-        # All-gather.
         if _COLLECTIVE_MARK_STEP:
             htorch.core.mark_step()
         dist.all_gather_into_tensor(output_tensor, input_, group=self.device_group)
-        # Reshape
         output_tensor = output_tensor.reshape((world_size, ) + input_size)
         output_tensor = output_tensor.movedim(0, dim)
         output_tensor = output_tensor.reshape(input_size[:dim] + (world_size * input_size[dim], ) +
@@ -105,7 +108,6 @@ class HpuCommunicator(DeviceCommunicatorBase):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if extra_tensors is not None:
             raise NotImplementedError("extra_tensors is not supported for HPU")
-        # Use dispatch_tensor in the plugin FusedMoEMethod for better performance
         return hidden_states, router_logits
 
     def combine(self, hidden_states: torch.Tensor, is_sequence_parallel: bool = False) -> torch.Tensor:

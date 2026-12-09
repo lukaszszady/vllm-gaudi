@@ -385,9 +385,7 @@ class HPUWorker(WorkerBase):
         init_worker_distributed_environment(self.vllm_config, self.rank, self.distributed_init_method, self.local_rank)
         # Set random seed.
         set_random_seed(self.model_config.seed)
-        # The device is open now (the opened /dev/accel node identifies the card); threads created from here on
-        # inherit the mask and the ones that already exist are pinned explicitly. Kimi-K3 is the only model that
-        # gets it by default; every other model keeps the base behaviour unless VLLM_HPU_BIND_NUMA enables it.
+        # After device open, so the opened /dev/accel node identifies the card. On by default only for Kimi-K3.
         if bind_mode() != "0" or is_kimi_k3_vllm_config(self.vllm_config):
             apply_affinity(self.rank, self.local_rank)
         with set_current_vllm_config(self.vllm_config):
