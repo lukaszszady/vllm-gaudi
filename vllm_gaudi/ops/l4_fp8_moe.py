@@ -7,14 +7,15 @@ local experts of a rank with expert parallelism. Every launch of a layer graph c
 a backend tensor and evaluates the dynamo guards of the modules the inputs were read from.
 
 VLLM_L4_FP8_MOE_STACKED selects what replaces the patched op after the conversion:
-  1       uses the base VLLM_HPU_MOE_STACKED_WEIGHTS implementation for stacked weights
+  1       one stacked weight tensor per kind (w13, w2) for all local experts;
+          per-expert scale lists stay as they are
 
   shared  additionally every scale list is one tensor repeated E times, a single graph input. This needs the
           scales of a kind to be equal within a layer (a unified scale file) and a Synapse that patches every
           occurrence of a repeated scale tensor; a layer whose scales differ keeps its per-expert list.
   scales  as 1, and the scales of each kind (intermediate, w12, w3) are one stacked [E] tensor, unbound per
-          expert inside the graph: few graph inputs per op with the same values (stage 2: the HPU graph replay pays
-          per tensor of a launch, low overhead per const scale tensor). The stacked scales are marked const like the
+          expert inside the graph: few graph inputs per op with the same values.
+          The stacked scales are marked const like the
           originals (hpu_initialize after the install).
 """
 import os

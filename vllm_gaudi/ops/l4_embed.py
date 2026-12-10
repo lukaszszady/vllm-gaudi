@@ -3,7 +3,7 @@
 
 The vocabulary-parallel embedding gives each rank 1/TP of the table, masks the tokens of the other shards and
 all-reduces [tokens, hidden]: one of the collectives of a decode step. With the whole table on every rank
-(disable_tp, +1.8 GB per rank for Llama-4-Maverick) the lookup needs no collective. The result is the same bits:
+(disable_tp: the whole table on every rank) the lookup needs no collective. The result is the same bits:
 the all-reduce adds one non-zero shard to zeros.
 """
 import os

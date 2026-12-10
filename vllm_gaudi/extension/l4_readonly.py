@@ -3,7 +3,7 @@
 
 Every launch of an HPU graph segment registers all its inputs as written by it (write-after-read events) and waits
 for the last producer of every input; for the weights both are useless after the warmup, nothing writes them. With
-the plugin of libs/pt57_g13s4+ and PT_HPU_L4_FIX bit 16 the launches skip the inputs inside the reported ranges.
+a PyTorch plugin that provides l4_set_readonly (enabled by PT_HPU_L4_FIX bit 16) the launches skip the inputs inside the reported ranges.
 Reported once, at the first decode step after the warmup: the storages of all parameters and buffers of the model on
 the device (the KV cache is not among them).
 """
@@ -25,7 +25,8 @@ def maybe_report(model):
     try:
         fn = ctypes.CDLL(None).l4_set_readonly
     except AttributeError:
-        logger.warning("L4_READONLY: the plugin has no l4_set_readonly (needs libs/pt57_g13s4 or later)")
+        logger.warning(
+            "L4_READONLY: the plugin has no l4_set_readonly (needs a PyTorch plugin that provides l4_set_readonly)")
         return
     seen = set()
     begins, ends = [], []
