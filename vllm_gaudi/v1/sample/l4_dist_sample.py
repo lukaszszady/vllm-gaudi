@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Llama-4 POC: sampling on the vocabulary shards of the TP ranks (VLLM_L4_DIST_SAMPLE=K).
 
-The reference decode step all-gathers the logits of the vocabulary-parallel lm_head ([8, 202048] bf16, ~0.5 ms of
-device time) and then sorts the whole vocabulary of every row for top-p (~1.5 ms). Here every rank keeps its
+The reference decode step all-gathers the logits of the vocabulary-parallel lm_head ([8, 202048] bf16,  of
+device time) and then sorts the whole vocabulary of every row for top-p (). Here every rank keeps its
 logits shard, takes its K largest (temperature-scaled) logits together with the shard's max and sum of exponents,
 and all-gathers only those ([B, 2K + 2] fp32). Every rank then has the same candidates and computes:
   greedy  the largest candidate, ties broken by the smallest vocabulary index: the reference argmax.
@@ -93,7 +93,7 @@ def dist_sample(local: torch.Tensor, md, shard) -> torch.Tensor:
 
 class _DistSampleModule(torch.nn.Module):
     """The shard-wise sampling of one kind of batch (all greedy / all random / mixed) as a module, so that it runs as
-    an HPU graph (VLLM_L4_DIST_SAMPLE_GRAPH=1): one replay instead of building ~30 lazy ops on the Python thread."""
+    an HPU graph (VLLM_L4_DIST_SAMPLE_GRAPH=1): one replay instead of building  on the Python thread."""
 
     def __init__(self, shard, k, all_greedy, all_random):
         super().__init__()

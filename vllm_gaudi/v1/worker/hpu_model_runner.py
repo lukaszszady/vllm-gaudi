@@ -138,11 +138,9 @@ else:
 from vllm_gaudi.extension.logger import logger as init_logger
 from vllm.model_executor.models.bert import _encode_token_type_ids
 
-_L4_PIN = os.environ.get("VLLM_L4_PIN", "0") == "1"
-_L4_READONLY = os.environ.get("VLLM_L4_READONLY", "0") == "1"
-_L4_CHUNK_REUSE = os.environ.get("VLLM_L4_CHUNK_REUSE", "0") == "1"
-_L4_HPUGRAPH_ASYNC = os.environ.get("VLLM_L4_HPUGRAPH_ASYNC", "0") == "1"
-
+_L4_PIN = os.environ.get("VLLM_L4_PIN", "0").lower() in ("1", "true")
+_L4_READONLY = os.environ.get("VLLM_L4_READONLY", "0").lower() in ("1", "true")
+_L4_CHUNK_REUSE = os.environ.get("VLLM_L4_CHUNK_REUSE", "0").lower() in ("1", "true")
 logger = init_logger()
 if os.environ.get("VLLM_L4_PIN", "0").lower() not in ("0", "1", "true", "false"):
     logger.warning("L4: unrecognized value for VLLM_L4_PIN: %s", os.environ.get("VLLM_L4_PIN"))
@@ -150,8 +148,6 @@ if os.environ.get("VLLM_L4_READONLY", "0").lower() not in ("0", "1", "true", "fa
     logger.warning("L4: unrecognized value for VLLM_L4_READONLY: %s", os.environ.get("VLLM_L4_READONLY"))
 if os.environ.get("VLLM_L4_CHUNK_REUSE", "0").lower() not in ("0", "1", "true", "false"):
     logger.warning("L4: unrecognized value for VLLM_L4_CHUNK_REUSE: %s", os.environ.get("VLLM_L4_CHUNK_REUSE"))
-if os.environ.get("VLLM_L4_HPUGRAPH_ASYNC", "0").lower() not in ("0", "1", "true", "false"):
-    logger.warning("L4: unrecognized value for VLLM_L4_HPUGRAPH_ASYNC: %s", os.environ.get("VLLM_L4_HPUGRAPH_ASYNC"))
 
 
 def is_interleaved(config: Any) -> bool:
@@ -4628,6 +4624,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     block_size=decode_block_size,
                     force_non_contiguous=True)
 
+        l4_chunk_same = False
         if self.model_has_chunked_attention:
             chunk_size_in_blocks = (self.model.model.config.text_config.attention_chunk_size // decode_block_size)
             seq_lens_block = [len(block_table) for block_table in block_tables_list]
@@ -4752,10 +4749,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         else:
             chunked_block_list_device = async_h2d_copy(chunked_block_list,
                                                        device=self.device) if self.model_has_chunked_attention else None
-        chunked_block_usage_device = async_h2d_copy(chunked_block_usage,
-                                                    device=self.device) if self.model_has_chunked_attention else None
-        chunked_block_groups_device = async_h2d_copy(chunked_block_groups,
-                                                     device=self.device) if self.model_has_chunked_attention else None
+            chunked_block_usage_device = async_h2d_copy(
+                chunked_block_usage, device=self.device) if self.model_has_chunked_attention else None
+            chunked_block_groups_device = async_h2d_copy(
+                chunked_block_groups, device=self.device) if self.model_has_chunked_attention else None
 
         if not sync_packed:
             token_ids_device = async_h2d_copy(token_ids, device=self.device)

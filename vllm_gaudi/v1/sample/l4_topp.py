@@ -2,8 +2,8 @@
 """Llama-4 POC: top-p sampling without sorting the vocabulary (VLLM_L4_TOPP_TOPK=K).
 
 vLLM's native top-p (the path the HPU takes) sorts the whole vocabulary of every row: for batch 8 and the
-202048-token vocabulary of Llama 4 that is ~1.8 ms of device time per decode step (the sort alone ~0.56 ms),
-against ~0.13 ms for greedy sampling. With VLLM_L4_TOPP_TOPK=K the nucleus is taken from the K largest logits
+202048-token vocabulary of Llama 4 that is  of device time per decode step (the sort alone ),
+against  for greedy sampling. With VLLM_L4_TOPP_TOPK=K the nucleus is taken from the K largest logits
 instead: probabilities are normalized over the full vocabulary, a token is kept while the probability mass of
 the strictly higher-ranked tokens is below top_p (the same rule as the reference cumsum over the ascending sort),
 and everything else is masked. The nucleus is identical to the reference whenever it has at most K tokens,
