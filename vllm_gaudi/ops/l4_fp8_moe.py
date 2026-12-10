@@ -7,7 +7,7 @@ local experts of a rank with expert parallelism. Every launch of a layer graph c
 a backend tensor and evaluates the dynamo guards of the modules the inputs were read from.
 
 VLLM_L4_FP8_MOE_STACKED selects what replaces the patched op after the conversion:
-  1       handled by the base VLLM_HPU_MOE_STACKED_WEIGHTS implementation in fp8_stacked_moe.py
+  1       uses the base VLLM_HPU_MOE_STACKED_WEIGHTS implementation for stacked weights
 
   shared  additionally every scale list is one tensor repeated E times, a single graph input. This needs the
           scales of a kind to be equal within a layer (a unified scale file) and a Synapse that patches every

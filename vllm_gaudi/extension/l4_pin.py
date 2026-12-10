@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Llama-4 POC: CPU placement of the worker threads (VLLM_L4_PIN=1).
 
-The HPU graph replay of a decode step is ~7.5 ms of C++ work on the worker's main thread; in every server instance
-one or two ranks are ~25% slower in every stage of the launch path, and the slowest rank sets the step. Here the main
+The HPU graph replay of a decode step involves C++ work on the worker's main thread; in every server instance
+some ranks may be slower in every stage of the launch path, and the slowest rank sets the step. Here the main
 thread of every rank gets a physical core of its own on the NUMA node of its card (its SMT sibling stays idle), and
 the other threads of the process get the rest of that node. Threads created later by the main thread inherit its
 single CPU, so the placement is repeated every VLLM_L4_PIN_EVERY decode steps.
@@ -16,7 +16,7 @@ from vllm_gaudi.extension.logger import logger as init_logger
 
 logger = init_logger()
 
-ENABLED = os.environ.get("VLLM_L4_PIN", "0") == "1"
+ENABLED = os.environ.get("VLLM_L4_PIN", "0").lower() in ("1", "true")
 EVERY = int(os.environ.get("VLLM_L4_PIN_EVERY", "2000"))
 
 

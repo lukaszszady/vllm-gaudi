@@ -14,7 +14,7 @@ from vllm_gaudi.extension.logger import logger as init_logger
 
 logger = init_logger()
 
-ENABLED = os.environ.get("VLLM_L4_READONLY", "0") == "1"
+ENABLED = os.environ.get("VLLM_L4_READONLY", "0").lower() in ("1", "true")
 _done = [False]
 
 
