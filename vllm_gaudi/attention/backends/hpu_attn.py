@@ -161,6 +161,8 @@ class HPUAttentionMetadata(HPUPagedAttentionMetadata, AttentionMetadata):
     last_chunk_indices_p: Optional[torch.Tensor] = None
     load_indices_tensor: Optional[torch.Tensor] = None  # shape: [batch,]
     store_indices_tensor: Optional[torch.Tensor] = None  # shape: [batch,]
+    ctx_padding_mask: Optional[torch.Tensor] = None
+    prompt_mask: Optional[torch.Tensor] = None
 
 
 @dataclass
@@ -693,21 +695,52 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                     attn_bias = None
                     window_size = (self.sliding_window, 0)
                     common_args['window_size'] = window_size
-            if self.is_chunked_attention and \
-                hasattr(attn_metadata, 'chunked_attn_bias') and attn_metadata.chunked_attn_bias is not None:
+            if self.is_chunked_attention and \n                hasattr(attn_metadata, 'chunked_attn_bias') and attn_metadata.chunked_attn_bias is not None:
                 attn_bias = attn_metadata.chunked_attn_bias
 
-            out = ops.prompt_attention(impl=self.prefill_impl,
-                                       query=query.view(query_shape),
-                                       key=key.view(kv_shape),
-                                       value=value.view(kv_shape),
-                                       is_causal=True,
-                                       attn_bias=attn_bias,
-                                       position_bias=position_bias,
-                                       valid_seq_lengths=attn_metadata.seq_lens_tensor,
-                                       **common_args)
-
-            output = out.reshape(batch_size, seq_len, hidden_size)
+            # Tiling for global layers with context to reduce transient memory
+            if not self.sliding_window and attn_metadata.context_lens_tensor is not None and self.prefill_impl == 'fsdpa_impl':
+                q_len = query_shape[1]
+                tile_size = 512
+                if q_len > tile_size:
+                    tiles = []
+                    for start_idx in range(0, q_len, tile_size):
+                        end_idx = min(start_idx + tile_size, q_len)
+                        # Slice query and bias for the tile
+                        q_tile = query.view(query_shape)[..., start_idx:end_idx, :]
+                        bias_tile = attn_bias[..., start_idx:end_idx, :] if attn_bias is not None else None
+                        tile_out = ops.prompt_attention(
+                            impl=self.prefill_impl,
+                            query=q_tile,
+                            key=key.view(kv_shape),
+                            value=value.view(kv_shape),
+                            is_causal=True,
+                            attn_bias=bias_tile,
+                            position_bias=position_bias,
+                            valid_seq_lengths=attn_metadata.seq_lens_tensor,
+                            **common_args)
+                        tiles.append(tile_out)
+                    out = torch.cat(tiles, dim=1)
+                else:
+                    out = ops.prompt_attention(impl=self.prefill_impl,
+                                               query=query.view(query_shape),
+                                               key=key.view(kv_shape),
+                                               value=value.view(kv_shape),
+                                               is_causal=True,
+                                               attn_bias=attn_bias,
+                                               position_bias=position_bias,
+                                               valid_seq_lengths=attn_metadata.seq_lens_tensor,
+                                               **common_args)
+            else:
+                out = ops.prompt_attention(impl=self.prefill_impl,
+                                           query=query.view(query_shape),
+                                           key=key.view(kv_shape),
+                                           value=value.view(kv_shape),
+                                           is_causal=True,
+                                           attn_bias=attn_bias,
+                                           position_bias=position_bias,
+                                           valid_seq_lengths=attn_metadata.seq_lens_tensor,
+                                           **common_args)
         else:
             # Decoding run.
             # GAUDISW-248985: decode block_list is the contiguous-identity layout, so
