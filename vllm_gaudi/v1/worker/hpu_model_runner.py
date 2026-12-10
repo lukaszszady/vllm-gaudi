@@ -1411,7 +1411,7 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
         'has_initial_states_p', 'last_chunk_indices_p', 'load_indices_tensor', 'store_indices_tensor',
         'query_start_loc', 'query_start_loc_p', 'padding_mask_flat', 'blocks_caching_range',
         'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids', 'indexer_block_index',
-        'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets'
+        'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets', 'ctx_padding_mask', 'prompt_mask'
     ])
     return attention_metadata
 
@@ -9375,7 +9375,7 @@ class HPUAttentionMetadataProcessor:
                 self.slice_thld = 8192
 
     def _set_attn_bias(self, attn_metadata: HPUAttentionMetadataV1, batch_size: int, seq_len: int, device: torch.device,
-                       dtype: torch.dtype) -> HPUAttentionMetadataV1:
+                           dtype: torch.dtype) -> HPUAttentionMetadataV1:
         """
         Set attention bias for prompt phase.
 
@@ -9420,11 +9420,34 @@ class HPUAttentionMetadataProcessor:
                                  diagonal=1)
         mask_small = causal_mask.logical_or(len_mask)
 
+        # If using FusedSDPA prompt path and we have context, provide the split-path components.
+        # For sliding window layers (e.g. Gemma4), we MUST still build the dense bias because the 
+        # split logic in HPUAttentionImpl is gated by 'not self.sliding_window'.
+        if self.prefill_use_fusedsdpa and max_context_len > 0:
+            ctx_padding_mask = torch.zeros((batch_size, 1, 1, max_context_len), dtype=dtype, device=device)
+            ctx_padding_mask.masked_fill_(past_small, -math.inf)
+            
+            prompt_mask = torch.zeros((batch_size, 1, seq_len, seq_len), dtype=dtype, device=device)
+            prompt_mask.masked_fill_(mask_small, -math.inf)
+            
+            # We still build the dense bias for the metadata, but the HPUAttentionImpl 
+            # will skip using it for global layers if the split path is enabled.
+            attn_bias = torch.zeros((batch_size, 1, seq_len, max_context_len + seq_len), dtype=dtype, device=device)
+            attn_bias[..., :max_context_len].masked_fill_(past_small, -math.inf)
+            attn_bias[..., max_context_len:].masked_fill_(mask_small, -math.inf)
+            
+            attn_metadata = custom_tuple_replace(prefill_metadata, "TrimmedAttentionMetadata", 
+                                                 attn_bias=attn_bias, 
+                                                 ctx_padding_mask=ctx_padding_mask, 
+                                                 prompt_mask=prompt_mask)
+            return attn_metadata
+
         attn_bias = torch.zeros((batch_size, 1, seq_len, max_context_len + seq_len), dtype=dtype, device=device)
         attn_bias[..., :max_context_len].masked_fill_(past_small, -math.inf)
         attn_bias[..., max_context_len:].masked_fill_(mask_small, -math.inf)
         attn_metadata = custom_tuple_replace(prefill_metadata, "TrimmedAttentionMetadata", attn_bias=attn_bias)
         return attn_metadata
+
 
     def _mm_bidirectional_block(self, image_seg_ids: torch.Tensor, batch_size: int, seq_len: int, window_size: int,
                                 shift: int, device: torch.device) -> torch.Tensor:

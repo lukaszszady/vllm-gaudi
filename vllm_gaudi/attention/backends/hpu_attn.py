@@ -415,6 +415,16 @@ class HPUMLAImpl(MLACommonImpl[HPUAttentionMetadata], torch.nn.Module):
         return x
 
 
+def _merge_split_attn(out_ctx, lse_ctx, out_prompt, lse_prompt):
+    # merge results in fp32: w = sigmoid(lse_ctx - lse_prompt)
+    # out = out_ctx * w + out_prompt * (1 - w)
+    out_ctx, lse_ctx = out_ctx.to(torch.float32), lse_ctx.to(torch.float32)
+    out_prompt, lse_prompt = out_prompt.to(torch.float32), lse_prompt.to(torch.float32)
+    
+    w = torch.sigmoid(lse_ctx - lse_prompt)
+    out = out_ctx * w + out_prompt * (1.0 - w)
+    return out
+
 class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
     """
     If the input tensors contain prompt tokens, the layout is as follows:
@@ -693,21 +703,47 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                     attn_bias = None
                     window_size = (self.sliding_window, 0)
                     common_args['window_size'] = window_size
-            if self.is_chunked_attention and \
-                hasattr(attn_metadata, 'chunked_attn_bias') and attn_metadata.chunked_attn_bias is not None:
+            if self.is_chunked_attention and \n                hasattr(attn_metadata, 'chunked_attn_bias') and attn_metadata.chunked_attn_bias is not None:
                 attn_bias = attn_metadata.chunked_attn_bias
-
-            out = ops.prompt_attention(impl=self.prefill_impl,
-                                       query=query.view(query_shape),
-                                       key=key.view(kv_shape),
-                                       value=value.view(kv_shape),
-                                       is_causal=True,
-                                       attn_bias=attn_bias,
-                                       position_bias=position_bias,
-                                       valid_seq_lengths=attn_metadata.seq_lens_tensor,
-                                       **common_args)
-
-            output = out.reshape(batch_size, seq_len, hidden_size)
+            
+            # Split prompt attention for global layers with context to avoid OOM
+            prompt_mask = getattr(attn_metadata, 'prompt_mask', None)
+            if not self.sliding_window and prompt_mask is not None and self.prefill_impl == 'fsdpa_impl':
+                out_ctx, lse_ctx = ops.prompt_attention(
+                    impl=self.prefill_impl,
+                    query=query.view(query_shape),
+                    key=key.view(kv_shape),
+                    value=value.view(kv_shape),
+                    is_causal=False,
+                    attn_bias=attn_bias,
+                    position_bias=position_bias,
+                    valid_seq_lengths=attn_metadata.seq_lens_tensor,
+                    return_lse=True,
+                    **common_args)
+                out_prompt, lse_prompt = ops.prompt_attention(
+                    impl=self.prefill_impl,
+                    query=query.view(query_shape),
+                    key=key.view(kv_shape),
+                    value=value.view(kv_shape),
+                    is_causal=True,
+                    attn_bias=prompt_mask,
+                    position_bias=position_bias,
+                    valid_seq_lengths=attn_metadata.seq_lens_tensor,
+                    return_lse=True,
+                    **common_args)
+                out_ctx, lse_ctx, out_prompt, lse_prompt = [t.to(torch.float32) for t in [out_ctx, lse_ctx, out_prompt, lse_prompt]]
+                w = torch.sigmoid(lse_ctx - lse_prompt)
+                out = (out_ctx * w + out_prompt * (1.0 - w)).to(query.dtype)
+            else:
+                out = ops.prompt_attention(impl=self.prefill_impl,
+                                           query=query.view(query_shape),
+                                           key=key.view(kv_shape),
+                                           value=value.view(kv_shape),
+                                           is_causal=True,
+                                           attn_bias=attn_bias,
+                                           position_bias=position_bias,
+                                           valid_seq_lengths=attn_metadata.seq_lens_tensor,
+                                           **common_args)
         else:
             # Decoding run.
             # GAUDISW-248985: decode block_list is the contiguous-identity layout, so
