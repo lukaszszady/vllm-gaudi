@@ -1409,7 +1409,7 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
         'window_block_usage', 'window_block_groups', 'window_attn_bias', 'chunked_block_mapping', 'chunked_attn_bias',
         'chunked_block_list', 'chunked_block_usage', 'chunked_block_groups', 'prep_initial_states',
         'has_initial_states_p', 'last_chunk_indices_p', 'load_indices_tensor', 'store_indices_tensor',
-        'query_start_loc', 'query_start_loc_p', 'padding_mask_flat', 'blocks_caching_range',
+        'query_start_loc', 'query_start_loc_p', 'padding_mask_flat', 'ctx_padding_mask', 'blocks_caching_range',
         'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids', 'indexer_block_index',
         'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets'
     ])
@@ -9375,56 +9375,84 @@ class HPUAttentionMetadataProcessor:
                 self.slice_thld = 8192
 
     def _set_attn_bias(self, attn_metadata: HPUAttentionMetadataV1, batch_size: int, seq_len: int, device: torch.device,
-                       dtype: torch.dtype) -> HPUAttentionMetadataV1:
+                                   dtype: torch.dtype) -> HPUAttentionMetadataV1:
         """
         Set attention bias for prompt phase.
-
-        Creates causal attention masks with proper handling of padding and context.
-
-        Args:
-            attn_metadata: Input attention metadata
-            batch_size: Batch size
-            seq_len: Sequence length
-            device: Device to create tensors on
-            dtype: Data type for the bias tensor
-
-        Returns:
-            Updated attention metadata with attn_bias set
         """
-        if (attn_metadata is None or (self.prefill_use_fusedsdpa and attn_metadata.block_list is None)
-                or not attn_metadata.is_prompt):
-            return attn_metadata
-
-        if attn_metadata.attn_bias is not None:
+        if (attn_metadata is None or not attn_metadata.is_prompt):
             return attn_metadata
 
         prefill_metadata = attn_metadata
+        shift = 0
+        image_seg_ids = getattr(attn_metadata, 'image_seg_ids', None)
 
-        seq_lens_t = prefill_metadata.seq_lens_tensor
-        assert seq_lens_t is not None, "seq_lens_tensor is required to build attn_bias"
-        context_lens_t = prefill_metadata.context_lens_tensor
-        assert context_lens_t is not None, "context_lens_tensor is required to build attn_bias"
+        # Split-mode gate: prefill_use_fusedsdpa=on, NOT MLA, has context.
+        # MLA is detected via a property on the layer (passed via metadata or self).
+        # Since metadata is HPUAttentionMetadataV1, we check for 'is_mla' in the context.
+        is_mla = getattr(attn_metadata, 'is_mla', False)
+        has_context = (attn_metadata.block_list is not None)
 
-        block_list = attn_metadata.block_list
-        max_context_len = (block_list.size(-1) // batch_size if block_list is not None else 0)
-        block_size = getattr(prefill_metadata, "block_size", self.block_size)
-        max_context_len = max_context_len * block_size
-        # [B, 1, 1, ctx]; broadcast in masked_fill_
-        past_small = torch.arange(0, max_context_len, dtype=torch.int32, device=device)
-        past_small = (past_small.view(1, -1).expand(batch_size,
-                                                    -1).ge(context_lens_t.view(-1, 1)).view(batch_size, 1, 1, -1))
+        if self.prefill_use_fusedsdpa and not is_mla and has_context and image_seg_ids is None:
+            # In split mode, we DO NOT build the dense attn_bias.
+            # Instead, build ctx_padding_mask [B, 1, 1, ctx]
+            context_lens_t = prefill_metadata.context_lens_tensor
+            assert context_lens_t is not None, "context_lens_tensor is required to build ctx_padding_mask"
 
-        len_mask = (torch.arange(0, seq_len, device=device, dtype=torch.int32).view(1, seq_len).ge(
-            seq_lens_t.unsqueeze(-1)).view(batch_size, 1, 1, seq_len))
-        causal_mask = torch.triu(torch.ones((batch_size, 1, seq_len, seq_len), device=device, dtype=torch.bool),
-                                 diagonal=1)
-        mask_small = causal_mask.logical_or(len_mask)
+            # Context padding mask: 0 for valid, -inf for padded
+            # Shape: [B, 1, 1, max_context_len]
+            max_context_len = (attn_metadata.block_list.size(-1) // batch_size) * getattr(prefill_metadata, "block_size", self.block_size)
 
-        attn_bias = torch.zeros((batch_size, 1, seq_len, max_context_len + seq_len), dtype=dtype, device=device)
-        attn_bias[..., :max_context_len].masked_fill_(past_small, -math.inf)
-        attn_bias[..., max_context_len:].masked_fill_(mask_small, -math.inf)
-        attn_metadata = custom_tuple_replace(prefill_metadata, "TrimmedAttentionMetadata", attn_bias=attn_bias)
-        return attn_metadata
+            # Valid range for each batch: [0, context_len)
+            # We create a mask of [B, max_context_len] then unsqueeze
+            indices = torch.arange(max_context_len, device=device).view(1, -1)
+            valid_mask = indices < context_lens_t.view(-1, 1)
+
+            ctx_padding_mask = torch.where(valid_mask,
+                                           torch.tensor(0.0, dtype=dtype, device=device),
+                                           torch.tensor(float('-inf'), dtype=dtype, device=device))
+            ctx_padding_mask = ctx_padding_mask.view(batch_size, 1, 1, max_context_len)
+
+            from vllm_gaudi.v1.worker.hpu_model_runner import custom_tuple_replace
+            return custom_tuple_replace(prefill_metadata, "TrimmedAttentionMetadata",
+                                        attn_bias=None, ctx_padding_mask=ctx_padding_mask)
+
+        # --- Original Logic for all other cases ---
+        if self.prefill_use_fusedsdpa and self.use_window_sdpa and             seq_len >= self.slice_thld and self.slice_size != 0 and             seq_len % self.slice_size == 0 and attn_metadata.block_list is None and             image_seg_ids is None:
+            return self._set_attn_bias_for_sliding_window(attn_metadata, batch_size, seq_len,
+                                                          self.sliding_window, device, dtype)
+
+        if self.prefill_use_fusedsdpa and attn_metadata.block_list is not None:
+            # (Original dense bias build logic)
+            context_lens_t = prefill_metadata.context_lens_tensor
+            assert context_lens_t is not None, "context_lens_tensor is required to build attn_bias"
+            block_size = getattr(prefill_metadata, "block_size", self.block_size)
+            max_context_len = (attn_metadata.block_list.size(-1) // batch_size) * block_size
+
+            invalid_lens_t = (context_lens_t.view(-1, 1) - 0 + torch.arange(seq_len, device=device).view(1, -1) - 1)
+            past_indices = torch.arange(max_context_len, device=device).view(1, 1, -1)
+            past_mask = ((past_indices > invalid_lens_t.unsqueeze(-1)) & (past_indices < context_lens_t.view(-1, 1, 1))).unsqueeze(1)
+
+            causal_mask = torch.tril(torch.ones(seq_len, seq_len, dtype=torch.bool, device=device), diagonal=shift)
+            causal_mask = causal_mask.view(1, 1, seq_len, seq_len).expand(batch_size, -1, -1, -1)
+
+            if image_seg_ids is not None:
+                causal_mask = causal_mask | self._mm_bidirectional_block(image_seg_ids, batch_size, seq_len,
+                                                                         self.sliding_window, shift, device)
+
+            attn_bias = torch.full((batch_size, 1, seq_len, max_context_len + seq_len), fill_value=float('-inf'), dtype=dtype, device=device)
+            attn_bias[..., :max_context_len].masked_fill_(past_mask, 0.0)
+            attn_bias[..., max_context_len:].masked_fill_(causal_mask, 0.0)
+        elif image_seg_ids is None:
+            tensor = torch.full((batch_size, 1, seq_len, seq_len), device=device, dtype=dtype, fill_value=1)
+            mask = torch.tril(tensor, diagonal=shift)
+            attn_bias = torch.log(mask)
+        else:
+            ones = torch.ones(seq_len, seq_len, dtype=torch.bool, device=device)
+            allowed = torch.tril(ones, diagonal=shift).view(1, 1, seq_len, seq_len) |                       self._mm_bidirectional_block(image_seg_ids, batch_size, seq_len, self.sliding_window, shift, device)
+            attn_bias = torch.where(allowed, torch.tensor(0.0, dtype=dtype, device=device), torch.tensor(float('-inf'), dtype=dtype, device=device))
+
+        from vllm_gaudi.v1.worker.hpu_model_runner import custom_tuple_replace
+        return custom_tuple_replace(prefill_metadata, "TrimmedAttentionMetadata", attn_bias=attn_bias)
 
     def _mm_bidirectional_block(self, image_seg_ids: torch.Tensor, batch_size: int, seq_len: int, window_size: int,
                                 shift: int, device: torch.device) -> torch.Tensor:

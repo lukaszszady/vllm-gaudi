@@ -2077,3 +2077,30 @@ def oot_get_quantization_config(quantization: str) -> QuantizationConfig:
 
 
 vllm_quant.get_quantization_config = oot_get_quantization_config
+
+def fsdpa_attention_with_lse(q, k, v, attn_bias, is_causal, scale, softmax_mode):
+    q_heads = q.shape[1]
+    kv_heads = k.shape[1]
+    gqa = kv_heads not in (q_heads, 1)
+    if gqa:
+        q_heads_per_group = q_heads // kv_heads
+        groups = kv_heads
+        bs, heads, seq_len, h_dim = q.shape
+        q = q.reshape(bs, groups, q_heads_per_group, seq_len, h_dim)
+        k = k.reshape(bs, groups, 1, seq_len, h_dim)
+        v = v.reshape(bs, groups, 1, seq_len, h_dim)
+        if attn_bias is not None:
+            bs_b, heads_b, seq_len_t, seq_len_s = attn_bias.shape
+            if heads_b == q_heads:
+                attn_bias = attn_bias.reshape(bs_b, groups, q_heads_per_group, seq_len_t, seq_len_s)
+            else:
+                attn_bias = attn_bias.unsqueeze(1)
+    out, m, linv, seed = torch.ops.hpu.sdpa_recomp_fwd(
+        q, k, v, attn_bias, 0.0, is_causal, scale, True, softmax_mode, None, "left", (-1, -1), None
+    )
+    if gqa:
+        out = out.reshape(q.shape[0], q_heads, q.shape[3], q.shape[4])
+        m = m.reshape(q.shape[0], q_heads, q.shape[3], 1)
+        linv = linv.reshape(q.shape[0], q_heads, q.shape[3], 1)
+    lse = m.float() - torch.log(linv.float())
+    return out, lse
