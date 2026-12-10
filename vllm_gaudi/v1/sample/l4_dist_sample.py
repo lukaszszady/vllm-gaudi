@@ -22,11 +22,12 @@ import torch
 
 from vllm_gaudi.extension.logger import logger as init_logger
 
-logger = init_logger()
-
 K = int(os.environ.get("VLLM_L4_DIST_SAMPLE", "0"))
 CHECK = os.environ.get("VLLM_L4_DIST_SAMPLE_CHECK", "0") == "1"
 GRAPH = os.environ.get("VLLM_L4_DIST_SAMPLE_GRAPH", "0") == "1"
+
+logger = init_logger()
+
 _EPS = 1e-5
 # local_ok: compute_logits may skip the all-gather; shard: (vocab start, valid columns, vocab size, columns)
 _state = {"local_ok": True, "shard": None}
@@ -106,8 +107,8 @@ class _DistSampleModule(torch.nn.Module):
                              temperature=temperature,
                              top_p=top_p)
         tp = get_tensor_model_parallel_world_size()
-        g = tensor_model_parallel_all_gather(local_pack(local, md, self.shard, self.k), dim=-1).view(
-            local.shape[0], tp, -1)
+        g = tensor_model_parallel_all_gather(local_pack(local, md, self.shard, self.k),
+                                             dim=-1).view(local.shape[0], tp, -1)
         return sample_gathered(g, md, self.k)
 
 
@@ -190,8 +191,8 @@ def install() -> None:
         if shard is None or logits_device.shape[-1] != shard[3] or shard[3] == shard[2]:
             return orig_run(self, batch_changed, logits_device, request_ids, pad_to, logits_requests)
         htorch.core.mark_step()
-        self.input_batch.update_async_output_token_ids()
-        md = self._prepare_sampling(batch_changed, request_ids, pad_to, logits_requests, self._async_spec_prev_num_slots())
+        self.input_batch.update_async_output_token_ids(self._async_spec_prev_num_slots())
+        md = self._prepare_sampling(batch_changed, request_ids, pad_to, logits_requests)
         _stats["calls"] += 1
         if _eligible(self, md):
             _stats["dist"] += 1
@@ -209,3 +210,30 @@ def install() -> None:
         if _stats["calls"] % 2000 == 0:
             logger.info("L4 dist sampling (K=%d): %s", K, _stats)
         return out, md
+
+    R._run_sampling = _run_sampling
+
+    def _full_logits(fn):
+
+        def wrapped(self, *args, **kwargs):
+            prev = _state["local_ok"]
+            _state["local_ok"] = False
+            try:
+                return fn(self, *args, **kwargs)
+            finally:
+                _state["local_ok"] = prev
+
+        return wrapped
+
+    orig_sample_tokens = R.sample_tokens
+    full_sample_tokens = _full_logits(orig_sample_tokens)
+
+    def sample_tokens(self, grammar_output):
+        if grammar_output is not None or getattr(self, "speculative_config", None):
+            return full_sample_tokens(self, grammar_output)
+        return orig_sample_tokens(self, grammar_output)
+
+    R.sample_tokens = sample_tokens
+    if hasattr(R, "_get_prompt_logprobs_dict"):
+        R._get_prompt_logprobs_dict = _full_logits(R._get_prompt_logprobs_dict)
+    logger.info("L4 dist sampling: %d candidates per rank (check=%s)", K, CHECK)

@@ -44,7 +44,6 @@ _L4_ROUTE_HIST = os.environ.get("VLLM_L4_ROUTE_HIST", "0") == "1"
 _L4_ROUTE_HIST_MAX_TOKENS = int(os.environ.get("VLLM_L4_ROUTE_HIST_MAX_TOKENS", "8"))
 L4_ROUTE_HIST_BUFS: list = []
 
-
 logger = init_logger()
 
 # Map model activation names to the activation strings the Gaudi fused-MoE op's
@@ -514,8 +513,6 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             name = getattr(layer, "layer_name", None) or f"moe{len(L4_ROUTE_HIST_BUFS)}"
             L4_ROUTE_HIST_BUFS.append((name, layer._l4_route_hist))
 
-
-
     def apply_monolithic(
         self,
         layer: FusedMoE,
@@ -539,8 +536,6 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 topk_weights /= topk_weights.sum(dim=-1, keepdim=True)
             topk_weights = topk_weights.to(x.dtype)
 
-
-
         # The HPU mixture_of_experts kernel compiles for bf16 (x.dtype) router
         # weights and int64 routing tables. The grouped-topk / custom-routing
         # helper returns float32 weights and int32 ids; the regular-topk path
@@ -555,8 +550,6 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         if hist is not None and x.shape[0] <= _L4_ROUTE_HIST_MAX_TOKENS:
             ids = topk_ids.reshape(-1)
             hist.index_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
-
-
 
         if layer.moe_config.dp_size > 1:
             dp_metadata = get_hpu_dp_metadata()
@@ -639,17 +632,12 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 topk_weights /= topk_weights.sum(dim=-1, keepdim=True)
             topk_weights = topk_weights.to(x.dtype)
 
-
-
         # See apply_monolithic: the bf16 HPU MoE kernel needs int64 routing
         # tables and x.dtype router weights. Normalize for every routing path
         # (grouped-topk / custom routing returns int32 + float32) so the kernel
         # graph receives dtype-consistent inputs and compiles.
         topk_ids = topk_ids.to(torch.int64)
         topk_weights = topk_weights.to(x.dtype)
-
-
-
 
         if layer.moe_config.dp_size > 1:
             dp_metadata = get_hpu_dp_metadata()

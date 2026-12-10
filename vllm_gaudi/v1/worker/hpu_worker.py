@@ -859,8 +859,11 @@ class HPUWorker(WorkerBase):
                 buf.zero_()
         elif self.step % _L4_ROUTE_HIST_EVERY == 0:
             out = os.path.join(os.environ.get("VLLM_L4_ROUTE_HIST_DIR", "."), f"route_hist_rank{self.rank}.json")
-            data = {"step": self.step, "rank": self.rank,
-                    "layers": [[name, buf.cpu().tolist()] for name, buf in L4_ROUTE_HIST_BUFS]}
+            data = {
+                "step": self.step,
+                "rank": self.rank,
+                "layers": [[name, buf.cpu().tolist()] for name, buf in L4_ROUTE_HIST_BUFS]
+            }
             with open(out + ".tmp", "w") as f:
                 json.dump(data, f)
             os.replace(out + ".tmp", out)

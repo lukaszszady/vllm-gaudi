@@ -26,7 +26,7 @@ from vllm_gaudi.extension.logger import logger as init_logger
 logger = init_logger()
 
 MODE = os.environ.get("VLLM_L4_FP8_MOE_STACKED", "0").lower()
-ENABLED = MODE in ("true", "shared", "scales")
+ENABLED = MODE in ("shared", "scales")
 SHARED_SCALES = MODE == "shared"
 STACKED_SCALES = MODE == "scales"
 

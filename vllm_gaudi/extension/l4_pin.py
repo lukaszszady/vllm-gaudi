@@ -66,6 +66,7 @@ def _card_node(rank):
             return int(n) if n and n.lstrip("-").isdigit() and int(n) >= 0 else 0
     return 0
 
+
 class _Pin:
 
     def __init__(self):

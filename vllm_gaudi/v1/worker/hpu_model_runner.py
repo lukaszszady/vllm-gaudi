@@ -136,11 +136,6 @@ else:
                                    "xgrammar.kernels.apply_token_bitmask_inplace_torch_compile")
 
 from vllm_gaudi.extension.logger import logger as init_logger
-from vllm_gaudi.extension import l4_hosttimes as l4ht
-from vllm_gaudi.extension import l4_pin as l4pin
-from vllm_gaudi.extension import l4_readonly as l4ro
-
-_L4_CHUNK_REUSE = os.environ.get("VLLM_L4_CHUNK_REUSE", "0") == "1"
 from vllm.model_executor.models.bert import _encode_token_type_ids
 
 logger = init_logger()
@@ -1384,13 +1379,9 @@ def _mark_unbacked_dim0(tensor: torch.Tensor):
 
 
 def _maybe_wrap_in_hpu_graph(*args, **kwargs):
-    # Llama4 POC: VLLM_L4_HPUGRAPH_ASYNC=1 queues the replay of the graph segments to the HPU graph thread, so the
-    # Python thread goes on (logits, sampler, next step) instead of waiting until every segment is launched.
-    return htorch.hpu.wrap_in_hpu_graph(
-        HpuModelAdapter(*args, **kwargs),
-        disable_tensor_cache=True,
-        asynchronous=os.environ.get("VLLM_L4_HPUGRAPH_ASYNC", "0") == "1") if htorch.utils.internal.is_lazy(
-        ) else HpuModelAdapter(*args, **kwargs)
+    return htorch.hpu.wrap_in_hpu_graph(HpuModelAdapter(
+        *args, **kwargs), disable_tensor_cache=True) if htorch.utils.internal.is_lazy() else HpuModelAdapter(
+            *args, **kwargs)
 
 
 def subtuple(obj: object, typename: str, to_copy: list[str], to_override: Optional[dict[str, object]] = None):
@@ -4624,26 +4615,19 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     block_size=decode_block_size,
                     force_non_contiguous=True)
 
-        l4_chunk_same = False
         if self.model_has_chunked_attention:
             chunk_size_in_blocks = (self.model.model.config.text_config.attention_chunk_size // decode_block_size)
             seq_lens_block = [len(block_table) for block_table in block_tables_list]
             num_seq_chunks = [math.ceil(sl / chunk_size_in_blocks) - 1 for sl in seq_lens_block]
-            # Llama4 POC (VLLM_L4_CHUNK_REUSE=1): while no sequence is longer than one attention chunk, the chunked
-            # block tables are the block tables, and so are the buffers built from them; reuse them, host and device.
-            l4_chunk_same = _L4_CHUNK_REUSE and not any(num_seq_chunks)
-            if l4_chunk_same:
-                chunked_block_list, chunked_block_groups, chunked_block_usage = block_list, block_groups, block_usage
-            else:
-                block_tables_chunk = [
-                    block_table[num_seq_chunks[i] * chunk_size_in_blocks:]
-                    for i, block_table in enumerate(block_tables_list)
-                ]
-                chunked_block_list, chunked_block_groups, chunked_block_usage = \
-                    self.get_habana_paged_attn_buffers(
-                        block_tables_chunk, slot_mapping.tolist(),
-                        padded_batch_size * num_tokens,
-                        block_size=decode_block_size)
+            block_tables_chunk = [
+                block_table[num_seq_chunks[i] * chunk_size_in_blocks:]
+                for i, block_table in enumerate(block_tables_list)
+            ]
+            chunked_block_list, chunked_block_groups, chunked_block_usage = \
+                self.get_habana_paged_attn_buffers(
+                    block_tables_chunk, slot_mapping.tolist(),
+                    padded_batch_size * num_tokens,
+                    block_size=decode_block_size)
 
         if self.num_mamba_like_layers > 0:
             mamba_block_size = self.cache_config.mamba_block_size
@@ -4723,8 +4707,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         # CPU<>HPU sync *should not* happen here.
         block_list_device = async_h2d_copy(block_list, device=self.device)
-        if l4_chunk_same:
-            chunked_block_list_device = block_list_device
         block_usage_device = async_h2d_copy(block_usage, device=self.device)
         block_groups_device = async_h2d_copy(block_groups, device=self.device)
         if not h2d_staged:
@@ -5118,8 +5100,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                 f"graphs{'T' if use_graphs else 'F'}")
         else:
             model_event_name = 'model_executable'
-        if l4ht.ENABLED:
-            l4ht.mark("fwd_in")
         with self.profiler.record_event('internal', model_event_name):
             hidden_states = self.model.forward(input_ids=token_ids,
                                                positions=position_ids,
@@ -5153,8 +5133,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                      f'seq{seq_len}_ctx'
                                                      f'{num_blocks}')):
             logits = self.model.compute_logits(hidden_states)
-        if l4ht.ENABLED:
-            l4ht.mark("logits_out")
         return non_flattened_hidden_states, aux_hidden_states, \
             hidden_states, logits
 
@@ -5643,12 +5621,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         warmup_mode: bool = False,
     ) -> ModelRunnerOutput | None:
 
-        if l4ht.ENABLED:
-            l4ht.exec_in()
-        if l4pin.ENABLED and not warmup_mode:
-            l4pin.maybe_pin(get_tensor_model_parallel_rank())
-        if l4ro.ENABLED and not warmup_mode:
-            l4ro.maybe_report(self.model)
         self.run_defragmenter(scheduler_output, warmup_mode)
 
         batch_changed = self._update_states(scheduler_output)
@@ -5726,8 +5698,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.warmup_mode = warmup_mode
         self.batch_changed = batch_changed
 
-        if l4ht.ENABLED:
-            l4ht.mark("exec_out")
         return None
 
     def set_attn_bias(self, attn_metadata, batch_size, seq_len, device, dtype):
@@ -6083,8 +6053,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self.event_start = self.profiler.get_timestamp_us()
             self.profiler.start("internal", "decode")
             htorch.core.mark_step()
-            if l4ht.ACTIVE:
-                l4ht.host_delay()
             non_flattened_hidden_states, aux_hidden_states, \
                 sample_hidden_states, logits_device = \
                     self._execute_model_generic(
@@ -6614,14 +6582,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     htorch.core.mark_step()
                 if not disable_mark_scales_as_const:
                     htcore.hpu_initialize(self.model, mark_only_scales_as_const=True)
-                # Llama-4 POC, FP8 (VLLM_L4_FP8_MOE_STACKED): MoE ops with a handful of graph inputs
-                # instead of 5 * E + 1, see l4_fp8_moe.py.
-                from vllm_gaudi.ops import l4_fp8_moe
-                if l4_fp8_moe.ENABLED and config.quantize and not is_fake_hpu():
-                    l4_fp8_moe.install(self.model)
-                    if l4_fp8_moe.STACKED_SCALES and not disable_mark_scales_as_const:
-                        htcore.hpu_initialize(self.model, mark_only_scales_as_const=True)
-                    htorch.core.mark_step()
                 if config.quantize and gaudi_envs.VLLM_HPU_MOE_STACKED_WEIGHTS and not is_fake_hpu():
                     from vllm_gaudi.ops.fp8_stacked_moe import install as _install_stacked_moe
 
