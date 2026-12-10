@@ -495,8 +495,27 @@ def _fsdpa_prompt_attention(query: torch.Tensor,
     # The kernel overflows a signed-int32 *byte* offset while striding the bias plane, so the limit
     # tracks the bias element size regardless of softmax precision (fp32 softmax upcasts internally
     # but still strides the 2 B/elem bias). No fp32 special-casing needed.
-    num_q_tiles = _fsdpa_num_q_tiles(attn_bias)
-    # Without a bias there is no plane to tile; _fsdpa_num_q_tiles already returns 1 for that case.
+    # Calculate tiling for both bias indexing limit and transient memory limit
+    # Calculate tiling for both bias indexing limit and transient memory limit
+    num_q_tiles_bias = _fsdpa_num_q_tiles(attn_bias)
+    
+    # Transient score matrix size: [B, H, Q, K]
+    # query is currently [B, H, Q, D] after transpose
+    B = query.size(0)
+    H = query.size(1)
+    Q = query.size(2)
+    if attn_bias is not None:
+        K = attn_bias.size(-1)
+    elif window_size is not None:
+        K = window_size if isinstance(window_size, int) else window_size[0]
+    else:
+        K = key.size(-2)
+    
+    # Target transient limit ~10 GiB to fit in available headroom
+    transient_limit = 10 * 1024**3
+    num_q_tiles_transient = math.ceil((B * H * Q * K * 2) / transient_limit)
+    
+    num_q_tiles = max(num_q_tiles_bias, num_q_tiles_transient)
     if attn_bias is None or num_q_tiles == 1:
         attn_weights = call_fsdpa(query, attn_bias)
     else:
