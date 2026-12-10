@@ -8153,21 +8153,29 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if (self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.is_kv_consumer):
             return
 
-        max_batch_size = max(1, min(self.max_num_seqs, self.max_num_tokens // self.max_model_len))
-        if self.supports_mm_inputs:
-            # Using batch_size 1 for profiling multimodal models
-            max_batch_size = 1
+        # Use the largest possible prompt bucket to capture peak transient memory.
+        # If buckets are not yet generated, use a heuristic based on max_num_batched_tokens.
+        prompt_cfg = None
+        if hasattr(self, 'bucketing_manager') and self.bucketing_manager.prompt_buckets:
+            # Maximize memory by choosing bucket with max (batch * query * total_len)
+            prompt_cfg = max(
+                self.bucketing_manager.prompt_buckets,
+                key=lambda b: b[0] * b[1] * (b[2] * self.block_size + b[1])
+            )
 
-        # Run a simple profile scenario using the existing dummy run infrastructure
-        if self.max_model_len < self.max_num_batched_tokens:
-            prompt_cfg = (max_batch_size, self.max_model_len, 0)
-        else:
-            # Assume bs=1 with max context for profile run
-            prompt_cfg = (1, self.max_num_batched_tokens,
-                          (self.max_model_len - self.max_num_batched_tokens + self.block_size - 1) // self.block_size)
+        if prompt_cfg is None:
+            max_batch_size = max(1, min(self.max_num_seqs, self.max_num_tokens // self.max_model_len))
+            if self.supports_mm_inputs:
+                max_batch_size = 1
+            if self.max_model_len < self.max_num_batched_tokens:
+                prompt_cfg = (max_batch_size, self.max_model_len, 0)
+            else:
+                prompt_cfg = (1, self.max_num_batched_tokens,
+                                (self.max_model_len - self.max_num_batched_tokens +
+                                 self.block_size - 1) // self.block_size)
+
         decode_cfg = None
         self._prepare_dummy_scenario(prompt_cfg, decode_cfg)
-
     def _dummy_run(self, max_num_batched_tokens: int) -> None:
         assert max_num_batched_tokens == 1
         # when P/D disagg used, add dummy prefill run for prefiller instance

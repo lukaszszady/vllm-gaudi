@@ -635,15 +635,22 @@ class HPUWorker(WorkerBase):
         if is_fake_hpu():
             fake_hpu_cache_alloc = 4 * 2**30  # take 4 GiB flat on fake hpu
             return fake_hpu_cache_alloc
+        # Profile memory usage to account for peak transients (e.g. in prefill).
+        torch.hpu.reset_peak_memory_stats()
+        baseline_mem = torch.hpu.memory_stats()['InUse']
         with HabanaMemoryProfiler() as m:
-            self.model_runner.profile_run(initialize_only=True)  # type: ignore[union-attr]
+            self.model_runner.profile_run(initialize_only=False)  # type: ignore[union-attr]
             torch.hpu.synchronize()
+
+        peak_mem = torch.hpu.memory_stats()['MaxInUse']
+        transient_peak = max(0, peak_mem - baseline_mem)
+
         msg = ("Model profiling run "
-               f"took {m.get_summary_string()}")
+               f"took {m.get_summary_string()} (peak transient: {format_bytes(transient_peak)})")
         logger.info(msg)
-        # At this point we should've allocated the maximum workspace for all
-        # recipes we will use the extra memory for graphs/blocks
-        free_hpu_memory = torch.hpu.mem_get_info()[0]
+
+        # Subtract the captured transient peak from the available memory budget
+        free_hpu_memory = torch.hpu.mem_get_info()[0] - transient_peak
 
         try:
             graph_reserved_mem = (float(os.environ.get('VLLM_GRAPH_RESERVED_MEM', '0.1'))
