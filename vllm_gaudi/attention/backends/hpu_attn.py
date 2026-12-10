@@ -634,15 +634,11 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                 key = key_cache.index_select(0, slot_mapping)
                 value = value_cache.index_select(0, slot_mapping)
 
-        if attn_metadata.is_prompt or seq_len > 1:
             # Prompt run.
             query_shape = (batch_size, seq_len, self.num_heads, self.head_size)
             kv_shape = (batch_size, -1, self.num_kv_heads, self.head_size)
 
             if key is None or value is None:
-                # KV-shared layer with no cache to read back from, i.e. the
-                # memory-profiling run before the KV cache exists. Feed zeros so
-                # the prompt kernel still sees well-shaped K/V.
                 zeros = torch.zeros((batch_size * seq_len, self.num_kv_heads, self.head_size),
                                     dtype=query.dtype,
                                     device=query.device)
@@ -651,7 +647,6 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
 
             attn_bias = attn_metadata.attn_bias
             position_bias = None
-            # If we have alibi_slopes, incorporate them with
             if (attn_metadata.block_list is None and self.prompt_position_bias is not None
                     and self.alibi_slopes is not None):
                 assert attn_bias is not None, \
@@ -660,12 +655,8 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                 slice_1_size = attn_bias.size(-2)
                 slice_2_size = attn_bias.size(-1)
                 if self.max_seq_len >= max(slice_1_size, slice_2_size):
-                    # Using pre-computed prompt_position_bias subset.
                     position_bias = self.prompt_position_bias[:, :, -slice_1_size:, -slice_2_size:]
-
                 else:
-                    # For longer sequences than precomputed,
-                    # recreate the bias. This is memory inefficient.
                     position_bias = _make_prompt_alibi_bias(
                         alibi_slopes=self.alibi_slopes,
                         seq_len=max(slice_1_size, slice_2_size),
@@ -674,9 +665,6 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
 
             block_list = attn_metadata.block_list if attn_metadata \
                 and attn_metadata.block_list is not None else None
-
-            # GAUDISW-248985: prefill context blocks are raw scattered ids, so the
-            # contiguous-PA fetch must gather by id (cache[:n] would read wrong rows).
             _set_fetch_by_id(self.k_cache, True)
             _set_fetch_by_id(self.v_cache, True)
 
@@ -697,17 +685,52 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                 hasattr(attn_metadata, 'chunked_attn_bias') and attn_metadata.chunked_attn_bias is not None:
                 attn_bias = attn_metadata.chunked_attn_bias
 
-            out = ops.prompt_attention(impl=self.prefill_impl,
-                                       query=query.view(query_shape),
-                                       key=key.view(kv_shape),
-                                       value=value.view(kv_shape),
-                                       is_causal=True,
-                                       attn_bias=attn_bias,
-                                       position_bias=position_bias,
-                                       valid_seq_lengths=attn_metadata.seq_lens_tensor,
-                                       **common_args)
+            # Split-mode: for global layers with context, we avoid materializing a dense [Q, K_ctx] bias.
+            ctx_padding_mask = getattr(attn_metadata, 'ctx_padding_mask', None)
+            if not self.sliding_window and ctx_padding_mask is not None:
+                # (a) Context part: query vs cached KV.
+                # Use cached K/V, exclude current prompt KV.
+                # For simplicity, we use fsdpa_attention_with_lse which handles GQA.
+                out_ctx, lse_ctx = ops.fsdpa_attention_with_lse(
+                    q=query.view(query_shape),
+                    k=key.view(kv_shape),
+                    v=value.view(kv_shape),
+                    attn_bias=ctx_padding_mask,
+                    is_causal=False,
+                    scale=self.scale,
+                    softmax_mode=self.softmax_mode
+                )
+                
+                # (b) Prompt part: query vs current tokens.
+                out_prompt, lse_prompt = ops.fsdpa_attention_with_lse(
+                    q=query.view(query_shape),
+                    k=key.view(kv_shape),
+                    v=value.view(kv_shape),
+                    attn_bias=None,
+                    is_causal=True,
+                    scale=self.scale,
+                    softmax_mode=self.softmax_mode
+                )
+                
+                # (c) Merge results using LSE.
+                out = ops.merge_split_attention(
+                    out_ctx=out_ctx, lse_ctx=lse_ctx,
+                    out_prompt=out_prompt, lse_prompt=lse_prompt,
+                    dtype=query.dtype
+                )
+            else:
+                out = ops.prompt_attention(impl=self.prefill_impl,
+                                           query=query.view(query_shape),
+                                           key=key.view(kv_shape),
+                                           value=value.view(kv_shape),
+                                           is_causal=True,
+                                           attn_bias=attn_bias,
+                                           position_bias=position_bias,
+                                           valid_seq_lengths=attn_metadata.seq_lens_tensor,
+                                           **common_args)
 
             output = out.reshape(batch_size, seq_len, hidden_size)
+
         else:
             # Decoding run.
             # GAUDISW-248985: decode block_list is the contiguous-identity layout, so

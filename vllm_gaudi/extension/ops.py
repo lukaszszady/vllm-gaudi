@@ -2077,3 +2077,70 @@ def oot_get_quantization_config(quantization: str) -> QuantizationConfig:
 
 
 vllm_quant.get_quantization_config = oot_get_quantization_config
+import torch
+
+def fsdpa_attention_with_lse(q, k, v, attn_bias, is_causal, scale, softmax_mode='fast'):
+    """
+    HPU wrapper to get (out, lse) from sdpa_recomp_fwd.
+    q: [B, H_q, S, D]
+    k, v: [B, H_kv, S, D]
+    """
+    bs, h_q, s_q, d = q.shape
+    h_kv = k.shape[1]
+    gqa = h_kv not in (h_q, 1)
+    
+    if gqa:
+        g = h_kv
+        h_per_g = h_q // h_kv
+        # Reshape for HPU op: [B, G, H_per_G, S, D]
+        q = q.view(bs, g, h_per_g, s_q, d)
+        k = k.view(bs, g, 1, k.shape[2], d)
+        v = v.view(bs, g, 1, v.shape[2], d)
+        
+        if attn_bias is not None:
+            # bias: [B, 1, Q, S] -> [B, G, H_per_G, Q, S]
+            # Our bias is typically [B, 1, 1, S] or [B, 1, Q, S]
+            b_bs, b_h, b_q, b_s = attn_bias.shape
+            if b_h == 1:
+                # Broadcastable
+                attn_bias = attn_bias.view(b_bs, 1, 1, b_q, b_s)
+            elif b_h == h_q:
+                attn_bias = attn_bias.view(b_bs, g, h_per_g, b_q, b_s)
+
+    # torch.ops.hpu.sdpa_recomp_fwd(q, k, v, attn_mask, dropout_p, is_causal, scale, 
+    #                             requires_backward, softmax_mode, valid_seq_len, 
+    #                             seq_padding_type, window_size, sink)
+    # requires_backward=True is needed to get m and linv.
+    out, m, linv, seed = torch.ops.hpu.sdpa_recomp_fwd(
+        q, k, v, attn_bias, 0.0, is_causal, scale, True, softmax_mode, None, 'right', (-1, -1), None
+    )
+    
+    if gqa:
+        # out: [B, G, H_per_G, S, D] -> [B, H_q, S, D]
+        out = out.view(bs, h_q, s_q, d)
+        # m, linv: [B, G, H_per_G, S, 1] -> [B, H_q, S, 1]
+        m = m.view(bs, h_q, s_q, 1)
+        linv = linv.view(bs, h_q, s_q, 1)
+        
+    # LSE = m - log(linv)
+    lse = m.float() - torch.log(linv.float())
+    return out, lse
+
+def merge_split_attention(out_ctx, lse_ctx, out_prompt, lse_prompt, dtype):
+    """
+    Merge two attention results.
+    out_ctx/prompt: [B, H, Q, D]
+    lse_ctx/prompt: [B, H, Q, 1]
+    """
+    # Formula: out = out_ctx * sigmoid(lse_ctx - lse_prompt) + out_prompt * sigmoid(lse_prompt - lse_ctx)
+    lse_ctx = lse_ctx.float()
+    lse_prompt = lse_prompt.float()
+    
+    diff = lse_ctx - lse_prompt
+    w = torch.sigmoid(diff)
+    
+    out_ctx = out_ctx.float()
+    out_prompt = out_prompt.float()
+    
+    res = out_ctx * w + out_prompt * (1.0 - w)
+    return res.to(dtype)
