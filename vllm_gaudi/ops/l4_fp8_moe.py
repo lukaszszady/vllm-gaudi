@@ -2,8 +2,8 @@
 """Llama-4 POC, FP8: the MoE op of an INC-converted model with few graph inputs.
 
 INC's PatchedVllmMixtureOfExpertsOp calls mixture_of_experts.fp8_fused_weights with one fp8 weight tensor and
-one scale tensor per local expert: 2 * E weights and 3 * E + 1 scales, 81 graph inputs per MoE layer for the
-16 local experts of a rank at TP=8 with expert parallelism. Every launch of a layer graph converts each input to
+one scale tensor per local expert: 2 * E weights and 3 * E + 1 scales, few graph inputs per MoE layer for the
+local experts of a rank at TP=8 with expert parallelism. Every launch of a layer graph converts each input to
 a backend tensor and evaluates the dynamo guards of the modules the inputs were read from.
 
 VLLM_L4_FP8_MOE_STACKED selects what replaces the patched op after the conversion:
@@ -14,7 +14,7 @@ VLLM_L4_FP8_MOE_STACKED selects what replaces the patched op after the conversio
           occurrence of a repeated scale tensor; a layer whose scales differ keeps its per-expert list.
   scales  as 1, and the scales of each kind (intermediate, w12, w3) are one stacked [E] tensor, unbound per
           expert inside the graph: 6 graph inputs per op with the same values (stage 2: the HPU graph replay pays
-          per tensor of a launch, ~0.2 us per const scale tensor). The stacked scales are marked const like the
+          per tensor of a launch, low overhead per const scale tensor). The stacked scales are marked const like the
           originals (hpu_initialize after the install).
 """
 import os
@@ -26,7 +26,9 @@ from vllm_gaudi.extension.logger import logger as init_logger
 logger = init_logger()
 
 MODE = os.environ.get("VLLM_L4_FP8_MOE_STACKED", "0").lower()
-ENABLED = MODE in ("shared", "scales")
+ENABLED = MODE in ("1", "true", "shared", "scales")
+if MODE and MODE not in ("1", "true", "shared", "scales"):
+    logger.warning("L4 FP8 MoE: unrecognized value for VLLM_L4_FP8_MOE_STACKED: %s", MODE)
 SHARED_SCALES = MODE == "shared"
 STACKED_SCALES = MODE == "scales"
 

@@ -80,7 +80,10 @@ class _Pin:
 _p = _Pin()
 
 
-def _plan(rank, world=8):
+def _plan(rank, world=None):
+    if world is None:
+        from vllm_gaudi.v1.worker.hpu_worker import get_tensor_model_parallel_world_size
+        world = get_tensor_model_parallel_world_size()
     allowed = os.sched_getaffinity(0)
     node = _card_node(rank)
     cpus = sorted(_node_cpus(node) & allowed)
