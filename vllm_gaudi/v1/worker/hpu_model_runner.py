@@ -9420,10 +9420,21 @@ class HPUAttentionMetadataProcessor:
                                  diagonal=1)
         mask_small = causal_mask.logical_or(len_mask)
 
-        attn_bias = torch.zeros((batch_size, 1, seq_len, max_context_len + seq_len), dtype=dtype, device=device)
-        attn_bias[..., :max_context_len].masked_fill_(past_small, -math.inf)
-        attn_bias[..., max_context_len:].masked_fill_(mask_small, -math.inf)
-        attn_metadata = custom_tuple_replace(prefill_metadata, "TrimmedAttentionMetadata", attn_bias=attn_bias)
+        if max_context_len > 0 and not self.sliding_window:
+            # Use split prompt attention to avoid dense bias [B, 1, Q, ctx + Q]
+            attn_bias = torch.zeros((batch_size, 1, 1, max_context_len), dtype=dtype, device=device)
+            attn_bias.masked_fill_(past_small, -math.inf)
+            # Store the prompt mask for the split path
+            prompt_mask = torch.zeros((batch_size, 1, seq_len, seq_len), dtype=dtype, device=device)
+            prompt_mask[..., :].masked_fill_(mask_small, -math.inf)
+        else:
+            attn_bias = torch.zeros((batch_size, 1, seq_len, max_context_len + seq_len), dtype=dtype, device=device)
+            attn_bias[..., :max_context_len].masked_fill_(past_small, -math.inf)
+            attn_bias[..., max_context_len:].masked_fill_(mask_small, -math.inf)
+            prompt_mask = None
+            
+        attn_metadata = custom_tuple_replace(prefill_metadata, "TrimmedAttentionMetadata", 
+                                             attn_bias=attn_bias, prompt_mask=prompt_mask)
         return attn_metadata
 
     def _mm_bidirectional_block(self, image_seg_ids: torch.Tensor, batch_size: int, seq_len: int, window_size: int,

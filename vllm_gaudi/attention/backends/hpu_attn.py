@@ -540,6 +540,23 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                     dtype=self.alibi_slopes.dtype,
                 )
 
+    def _fused_sdpa_with_lse(self, q, k, v, attn_bias, is_causal, scale, 
+                               valid_seq_lengths, common_args):
+        # Use the dispatcher directly to get LSE
+        # Args: q, k, v, attn_mask, p, scale, is_causal, requires_backward, softmax_mode, valid_seq_len, seq_padding_type, window_size, sink
+        softmax_mode = 'fp32' if get_config().fp32_softmax else 'fast'
+        
+        # Prepare args for torch.ops.hpu.sdpa_recomp_fwd
+        # We need to match the signature of sdpa_recomp_fwd
+        args = [
+            q, k, v, attn_bias, 0.0, is_causal, scale, softmax_mode, True, 
+            valid_seq_lengths, 'right', (-1, -1), None
+        ]
+        
+        out, m, linv, seed = torch.ops.hpu.sdpa_recomp_fwd(*args)
+        lse = (m - torch.log(linv)).to(out.dtype)
+        return out, lse
+
     def forward(
         self,
         layer: AttentionLayer,
@@ -697,15 +714,45 @@ class HPUAttentionImpl(AttentionImpl, torch.nn.Module):
                 hasattr(attn_metadata, 'chunked_attn_bias') and attn_metadata.chunked_attn_bias is not None:
                 attn_bias = attn_metadata.chunked_attn_bias
 
-            out = ops.prompt_attention(impl=self.prefill_impl,
-                                       query=query.view(query_shape),
-                                       key=key.view(kv_shape),
-                                       value=value.view(kv_shape),
-                                       is_causal=True,
-                                       attn_bias=attn_bias,
-                                       position_bias=position_bias,
-                                       valid_seq_lengths=attn_metadata.seq_lens_tensor,
-                                       **common_args)
+            # Split prompt attention for global layers with context to avoid OOM
+            prompt_mask = getattr(attn_metadata, 'prompt_mask', None)
+            if not self.sliding_window and prompt_mask is not None and self.prefill_impl == 'fsdpa_impl':
+                out_ctx, lse_ctx = ops.prompt_attention(
+                    impl=self.prefill_impl,
+                    query=query.view(query_shape),
+                    key=key.view(kv_shape),
+                    value=value.view(kv_shape),
+                    is_causal=False,
+                    attn_bias=attn_bias,
+                    position_bias=position_bias,
+                    valid_seq_lengths=attn_metadata.seq_lens_tensor,
+                    return_lse=True,
+                    **common_args)
+                out_prompt, lse_prompt = ops.prompt_attention(
+                    impl=self.prefill_impl,
+                    query=query.view(query_shape),
+                    key=key.view(kv_shape),
+                    value=value.view(kv_shape),
+                    is_causal=True,
+                    attn_bias=prompt_mask,
+                    position_bias=position_bias,
+                    valid_seq_lengths=attn_metadata.seq_lens_tensor,
+                    return_lse=True,
+                    **common_args)
+                out_ctx, lse_ctx, out_prompt, lse_prompt = [t.to(torch.float32) for t in [out_ctx, lse_ctx, out_prompt, lse_prompt]]
+                w_ctx, w_prompt = torch.exp(lse_ctx), torch.exp(lse_prompt)
+                out = (out_ctx * w_ctx + out_prompt * w_prompt) / (w_ctx + w_prompt + 1e-6)
+                out = out.to(query.dtype)
+            else:
+                out = ops.prompt_attention(impl=self.prefill_impl,
+                                           query=query.view(query_shape),
+                                           key=key.view(kv_shape),
+                                           value=value.view(kv_shape),
+                                           is_causal=True,
+                                           attn_bias=attn_bias,
+                                           position_bias=position_bias,
+                                           valid_seq_lengths=attn_metadata.seq_lens_tensor,
+                                           **common_args)
 
             output = out.reshape(batch_size, seq_len, hidden_size)
         else:

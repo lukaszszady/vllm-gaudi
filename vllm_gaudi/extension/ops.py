@@ -460,7 +460,8 @@ def _fsdpa_prompt_attention(query: torch.Tensor,
                             valid_seq_lengths: Optional[torch.Tensor] = None,
                             window_size: Optional[int] = None,
                             sinks: Optional[torch.Tensor] = None,
-                            **ignored_args) -> torch.Tensor:
+                            return_lse: bool = False,
+                            **ignored_args) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     query = query.transpose(1, 2)
     key = key.transpose(1, 2)
     value = value.transpose(1, 2)
@@ -473,7 +474,6 @@ def _fsdpa_prompt_attention(query: torch.Tensor,
     assert attn_bias is not None or valid_seq_lengths is not None, \
         'Either attn_bias or valid_seq_lengths must be != None'
 
-    # moved to ModuleFusedSDPA and ModuleFP8FusedSDPA after the dispatching for sliced FusedSDPA when INC is not used
     if is_causal and attn_bias is not None and USING_INC:
         # TODO: causal + attn_bias is not yet supported
         is_causal = False
@@ -487,34 +487,45 @@ def _fsdpa_prompt_attention(query: torch.Tensor,
             args += [window_size] if window_size else [None]
         else:
             args += [window_size] if window_size else []
-        # use sinks in fsdpa
         if sinks is not None:
             args += [sinks]
-        return fsdpa_op(*args)
+        
+        if not return_lse:
+            return fsdpa_op(*args)
+        
+        # Return (out, lse). LSE = m - log(linv).
+        out, m, linv, seed = torch.ops.hpu.sdpa_recomp_fwd(*args)
+        lse = (m - torch.log(linv)).to(out.dtype)
+        return out, lse
 
-    # The kernel overflows a signed-int32 *byte* offset while striding the bias plane, so the limit
-    # tracks the bias element size regardless of softmax precision (fp32 softmax upcasts internally
-    # but still strides the 2 B/elem bias). No fp32 special-casing needed.
-    num_q_tiles = _fsdpa_num_q_tiles(attn_bias)
-    # Without a bias there is no plane to tile; _fsdpa_num_q_tiles already returns 1 for that case.
+    num_q_tiles = _fsdpa_num_q_tiles(attn_bias) if attn_bias is not None else 1
     if attn_bias is None or num_q_tiles == 1:
         attn_weights = call_fsdpa(query, attn_bias)
     else:
-        # Attention rows are independent: a query tile attends to the full K/V, so its softmax is
-        # already complete and the tiles simply concatenate. No online rescaling is needed, unlike
-        # the KV chunking done by SlicedFusedSDPA. The explicit bias carries the causal structure,
-        # so each tile only needs the matching rows of it.
         q_len = query.size(-2)
         tile = math.ceil(q_len / num_q_tiles)
         tiles = []
+        lses = []
         for start in range(0, q_len, tile):
             end = min(start + tile, q_len)
-            # Views, not copies: the bias slice is already contiguous (the trailing dim is whole),
-            # and the untiled path likewise hands the kernel a transposed, non-contiguous query.
-            tiles.append(call_fsdpa(query[..., start:end, :], attn_bias[..., start:end, :]))
-        attn_weights = torch.cat(tiles, dim=-2)
+            res = call_fsdpa(query[..., start:end, :], attn_bias[..., start:end, :])
+            if return_lse:
+                tiles.append(res[0])
+                lses.append(res[1])
+            else:
+                tiles.append(res)
+        
+        if return_lse:
+            attn_weights = (torch.cat(tiles, dim=-2), torch.cat(lses, dim=-2))
+        else:
+            attn_weights = torch.cat(tiles, dim=-2)
 
-    attn_weights = attn_weights.transpose(1, 2)
+    if not return_lse:
+        attn_weights = attn_weights.transpose(1, 2)
+    else:
+        out, lse = attn_weights
+        attn_weights = (out.transpose(1, 2), lse)
+        
     if sinks is not None:
         htcore.mark_step()
     return attn_weights
@@ -522,8 +533,9 @@ def _fsdpa_prompt_attention(query: torch.Tensor,
 
 def prompt_attention(
     impl: str,
+    return_lse: bool = False,
     **args,
-) -> torch.Tensor:
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     _get_context(args)
     impl_mapping = {
         'naive_impl': _naive_prompt_attention,
@@ -531,6 +543,10 @@ def prompt_attention(
         'flex_impl': _flex_prompt_attention,
     }
     assert impl in impl_mapping, f'Unsupported implementation: {impl}'
+    
+    if return_lse:
+        args['return_lse'] = True
+        
     return impl_mapping[impl](**args)
 
 
