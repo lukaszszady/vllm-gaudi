@@ -8142,16 +8142,21 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_run(self, initialize_only=False) -> None:
-        if initialize_only:
-            return
-
-        if any(isinstance(lc.spec, MambaSpec) for lc in self.get_kv_cache_layer_configs().values()):
-            # dummy preparation is not working for hybrid models
-            return
-
         # Skip profile run on decode instances
         if (self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.is_kv_consumer):
             return
+
+        # Account for MM encoder peak transients
+        if self.supports_mm_inputs:
+            try:
+                from vllm.multimodal.encoder_budget import MultiModalBudget
+                mm_budget = MultiModalBudget(self.vllm_config, self.mm_registry)
+                for modality in mm_budget.mm_limits:
+                    # Use a small count (1) to just trigger the graph/allocation
+                    self.model.embed_multimodal(**self._get_mm_dummy_batch(modality, count_override=1))
+                    torch.hpu.synchronize()
+            except Exception:
+                pass
 
         max_batch_size = max(1, min(self.max_num_seqs, self.max_num_tokens // self.max_model_len))
         if self.supports_mm_inputs:
