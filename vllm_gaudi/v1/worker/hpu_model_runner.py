@@ -1411,7 +1411,8 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
         'has_initial_states_p', 'last_chunk_indices_p', 'load_indices_tensor', 'store_indices_tensor',
         'query_start_loc', 'query_start_loc_p', 'padding_mask_flat', 'blocks_caching_range',
         'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids', 'indexer_block_index',
-        'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets', 'ctx_padding_mask', 'prompt_mask'
+        'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets', 'ctx_padding_mask',
+        'prompt_mask'
     ])
     return attention_metadata
 
@@ -4532,12 +4533,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                                   block_list.shape[0], index_width)
 
         if self.interleaved_sliding_window:
-            sliding_block_size = (self.sliding_window // decode_block_size)
+            sliding_block_size = (self.sliding_window + decode_block_size - 1) // decode_block_size + 1
 
             # Adjust sliding block size for specific model types
-            model_type = self._get_model_type()
-            if model_type is not None and model_type in ["gpt_oss"]:
-                sliding_block_size += 1
+
+            # Remove gpt_oss special case as we now keep enough blocks for all SWA models
+            pass  # sliding_block_size += 1
 
             window_block_tables = [block_table[-sliding_block_size:] for block_table in block_tables_list]
             # Sliding window blocks have scattered IDs (not identity layout),
@@ -9375,7 +9376,7 @@ class HPUAttentionMetadataProcessor:
                 self.slice_thld = 8192
 
     def _set_attn_bias(self, attn_metadata: HPUAttentionMetadataV1, batch_size: int, seq_len: int, device: torch.device,
-                           dtype: torch.dtype) -> HPUAttentionMetadataV1:
+                       dtype: torch.dtype) -> HPUAttentionMetadataV1:
         """
         Set attention bias for prompt phase.
 
@@ -9421,24 +9422,25 @@ class HPUAttentionMetadataProcessor:
         mask_small = causal_mask.logical_or(len_mask)
 
         # If using FusedSDPA prompt path and we have context, provide the split-path components.
-        # For sliding window layers (e.g. Gemma4), we MUST still build the dense bias because the 
+        # For sliding window layers (e.g. Gemma4), we MUST still build the dense bias because the
         # split logic in HPUAttentionImpl is gated by 'not self.sliding_window'.
         if self.prefill_use_fusedsdpa and max_context_len > 0:
             ctx_padding_mask = torch.zeros((batch_size, 1, 1, max_context_len), dtype=dtype, device=device)
             ctx_padding_mask.masked_fill_(past_small, -math.inf)
-            
+
             prompt_mask = torch.zeros((batch_size, 1, seq_len, seq_len), dtype=dtype, device=device)
             prompt_mask.masked_fill_(mask_small, -math.inf)
-            
-            # We still build the dense bias for the metadata, but the HPUAttentionImpl 
+
+            # We still build the dense bias for the metadata, but the HPUAttentionImpl
             # will skip using it for global layers if the split path is enabled.
             attn_bias = torch.zeros((batch_size, 1, seq_len, max_context_len + seq_len), dtype=dtype, device=device)
             attn_bias[..., :max_context_len].masked_fill_(past_small, -math.inf)
             attn_bias[..., max_context_len:].masked_fill_(mask_small, -math.inf)
-            
-            attn_metadata = custom_tuple_replace(prefill_metadata, "TrimmedAttentionMetadata", 
-                                                 attn_bias=attn_bias, 
-                                                 ctx_padding_mask=ctx_padding_mask, 
+
+            attn_metadata = custom_tuple_replace(prefill_metadata,
+                                                 "TrimmedAttentionMetadata",
+                                                 attn_bias=attn_bias,
+                                                 ctx_padding_mask=ctx_padding_mask,
                                                  prompt_mask=prompt_mask)
             return attn_metadata
 
@@ -9447,7 +9449,6 @@ class HPUAttentionMetadataProcessor:
         attn_bias[..., max_context_len:].masked_fill_(mask_small, -math.inf)
         attn_metadata = custom_tuple_replace(prefill_metadata, "TrimmedAttentionMetadata", attn_bias=attn_bias)
         return attn_metadata
-
 
     def _mm_bidirectional_block(self, image_seg_ids: torch.Tensor, batch_size: int, seq_len: int, window_size: int,
                                 shift: int, device: torch.device) -> torch.Tensor:
@@ -9520,14 +9521,14 @@ class HPUAttentionMetadataProcessor:
                 frame_base = torch.clamp(round_up_ctx - max_context_len, min=0)
                 context_lens_trimmed = context_lens_t - frame_base
                 invalid_lens_t = (context_lens_trimmed.view(-1, 1) - window_size +
-                                  torch.arange(seq_len, device=device).view(1, -1) - 1)
+                                  torch.arange(seq_len, device=device).view(1, -1))
                 past_indices = torch.arange(max_context_len, device=device).view(1, 1, -1)
                 past_mask = ((past_indices > invalid_lens_t.unsqueeze(-1)) &
                              (past_indices < context_lens_trimmed.view(-1, 1, 1))).unsqueeze(1)
             else:
                 # Full block list: use absolute coordinate frame with window lower bound
                 invalid_lens_t = (context_lens_t.view(-1, 1) - window_size +
-                                  torch.arange(seq_len, device=device).view(1, -1) - 1)
+                                  torch.arange(seq_len, device=device).view(1, -1))
                 past_indices = torch.arange(max_context_len, device=device).view(1, 1, -1)
                 past_mask = ((past_indices > invalid_lens_t.unsqueeze(-1)) &
                              (past_indices < context_lens_t.view(-1, 1, 1))).unsqueeze(1)
