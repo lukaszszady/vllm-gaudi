@@ -831,8 +831,6 @@ class HPUWorker(WorkerBase):
         if self.step_debug:
             self.step_debug(f'step={self.step}')
         if _L4_ROUTE_HIST:
-        if _L4_ROUTE_HIST:
-            self._l4_route_hist_step()
             self._l4_route_hist_step()
         if self.step_profiler and self.step == self.profile_steps[0]:
             self.step_profiler.start()
@@ -852,20 +850,6 @@ class HPUWorker(WorkerBase):
         # NOTE(Harish): removed "if self.rank == 0 else None" for KV_connector enabling with TP>1
         # referred to Gpu Model Runner, KV connector aggregation expects valid output from all ranks
         return output
-
-    def _l4_route_hist_step(self) -> None:
-        import json
-        from vllm_gaudi.ops.hpu_fused_moe import L4_ROUTE_HIST_BUFS
-        if self.step == 0:
-            for _, buf in L4_ROUTE_HIST_BUFS:
-                buf.zero_()
-        elif self.step % _L4_ROUTE_HIST_EVERY == 0:
-            out = os.path.join(os.environ.get("VLLM_L4_ROUTE_HIST_DIR", "."), f"route_hist_rank{self.rank}.json")
-            data = {"step": self.step, "rank": self.rank,
-                    "layers": [[name, buf.cpu().tolist()] for name, buf in L4_ROUTE_HIST_BUFS]}
-            with open(out + ".tmp", "w") as f:
-                json.dump(data, f)
-            os.replace(out + ".tmp", out)
 
     def _l4_route_hist_step(self) -> None:
         import json

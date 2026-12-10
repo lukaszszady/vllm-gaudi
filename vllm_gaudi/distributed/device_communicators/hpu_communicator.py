@@ -13,11 +13,11 @@ from vllm.distributed.parallel_state import GroupCoordinator, get_dp_group, get_
 import habana_frameworks.torch as htorch  # noqa: F401
 
 import vllm_gaudi.envs as gaudi_envs
-
-_L4_AR_NO_MARK_STEP = os.environ.get("VLLM_L4_AR_NO_MARK_STEP", "0") == "1"
 from vllm_gaudi.v1.worker.hpu_dp_utils import get_hpu_dp_metadata
 
 _COLLECTIVE_MARK_STEP = gaudi_envs.VLLM_HPU_COLLECTIVE_MARK_STEP
+
+_L4_AR_NO_MARK_STEP = os.environ.get("VLLM_L4_AR_NO_MARK_STEP", "0") == "1"
 
 
 def _compile_on_one_rank() -> bool:
@@ -63,8 +63,7 @@ class HpuCommunicator(DeviceCommunicatorBase):
         # FIXME(kzawora): this is a workaround for a bug in Habana PT bridge
         # occurring when PT_HPU_ENABLE_LAZY_COLLECTIVES=true env var is used
         # (which is required for tensor parallel HPUGraph inference)
-        if _COLLECTIVE_MARK_STEP:
-        if not _L4_AR_NO_MARK_STEP:
+        if _COLLECTIVE_MARK_STEP and not _L4_AR_NO_MARK_STEP:
             htorch.core.mark_step()
         if torch.compiler.is_compiling() and self.device_group_name is not None:
             # Emit the ops dynamo would remap dist.all_reduce to, but skip the remap itself: it inlines

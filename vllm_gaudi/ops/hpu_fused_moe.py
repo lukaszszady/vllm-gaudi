@@ -515,10 +515,6 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             L4_ROUTE_HIST_BUFS.append((name, layer._l4_route_hist))
 
 
-        if _L4_ROUTE_HIST:
-            layer._l4_route_hist = torch.zeros(layer.global_num_experts, dtype=torch.int32, device="hpu")
-            name = getattr(layer, "layer_name", None) or f"moe{len(L4_ROUTE_HIST_BUFS)}"
-            L4_ROUTE_HIST_BUFS.append((name, layer._l4_route_hist))
 
     def apply_monolithic(
         self,
@@ -543,10 +539,6 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 topk_weights /= topk_weights.sum(dim=-1, keepdim=True)
             topk_weights = topk_weights.to(x.dtype)
 
-        hist = getattr(layer, "_l4_route_hist", None)
-        if hist is not None and x.shape[0] <= _L4_ROUTE_HIST_MAX_TOKENS:
-            ids = topk_ids.reshape(-1)
-            hist.index_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
 
 
         # The HPU mixture_of_experts kernel compiles for bf16 (x.dtype) router
@@ -565,10 +557,6 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             hist.index_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
 
 
-        hist = getattr(layer, "_l4_route_hist", None)
-        if hist is not None and x.shape[0] <= _L4_ROUTE_HIST_MAX_TOKENS:
-            ids = topk_ids.reshape(-1)
-            hist.index_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
 
         if layer.moe_config.dp_size > 1:
             dp_metadata = get_hpu_dp_metadata()
@@ -651,10 +639,6 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 topk_weights /= topk_weights.sum(dim=-1, keepdim=True)
             topk_weights = topk_weights.to(x.dtype)
 
-        hist = getattr(layer, "_l4_route_hist", None)
-        if hist is not None and x.shape[0] <= _L4_ROUTE_HIST_MAX_TOKENS:
-            ids = topk_ids.reshape(-1)
-            hist.index_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
 
 
         # See apply_monolithic: the bf16 HPU MoE kernel needs int64 routing
@@ -664,16 +648,8 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         topk_ids = topk_ids.to(torch.int64)
         topk_weights = topk_weights.to(x.dtype)
 
-        hist = getattr(layer, "_l4_route_hist", None)
-        if hist is not None and x.shape[0] <= _L4_ROUTE_HIST_MAX_TOKENS:
-            ids = topk_ids.reshape(-1)
-            hist.index_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
 
 
-        hist = getattr(layer, "_l4_route_hist", None)
-        if hist is not None and x.shape[0] <= _L4_ROUTE_HIST_MAX_TOKENS:
-            ids = topk_ids.reshape(-1)
-            hist.index_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
 
         if layer.moe_config.dp_size > 1:
             dp_metadata = get_hpu_dp_metadata()

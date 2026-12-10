@@ -50,15 +50,21 @@ def _node_cpus(node):
 
 
 def _card_node(rank):
-    """NUMA node of the card of a rank: module id == rank (HABANA_VISIBLE_MODULES=0..7)."""
+    """NUMA node of the card for a given local rank."""
+    modules_env = os.environ.get("HABANA_VISIBLE_MODULES", "")
+    if not modules_env:
+        return 0
+    modules = modules_env.split(",")
+    if rank >= len(modules):
+        return 0
+    target_module_id = modules[rank]
     for d in sorted(os.listdir("/sys/class/accel")):
         if not d.startswith("accel") or "control" in d:
             continue
-        if _read(f"/sys/class/accel/{d}/device/module_id") == str(rank):
+        if _read(f"/sys/class/accel/{d}/device/module_id") == target_module_id:
             n = _read(f"/sys/class/accel/{d}/device/numa_node")
             return int(n) if n and n.lstrip("-").isdigit() and int(n) >= 0 else 0
     return 0
-
 
 class _Pin:
 

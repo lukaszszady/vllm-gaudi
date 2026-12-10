@@ -7,8 +7,8 @@ one scale tensor per local expert: 2 * E weights and 3 * E + 1 scales, 81 graph 
 a backend tensor and evaluates the dynamo guards of the modules the inputs were read from.
 
 VLLM_L4_FP8_MOE_STACKED selects what replaces the patched op after the conversion:
-  1       the fp8 weights of a layer are two stacked tensors, unbound per expert inside the graph (the same
-          bytes in the same order: numerically neutral). The scales stay as INC made them.
+  1       handled by the base VLLM_HPU_MOE_STACKED_WEIGHTS implementation in fp8_stacked_moe.py
+
   shared  additionally every scale list is one tensor repeated E times, a single graph input. This needs the
           scales of a kind to be equal within a layer (a unified scale file) and a Synapse that patches every
           occurrence of a repeated scale tensor; a layer whose scales differ keeps its per-expert list.
@@ -26,7 +26,7 @@ from vllm_gaudi.extension.logger import logger as init_logger
 logger = init_logger()
 
 MODE = os.environ.get("VLLM_L4_FP8_MOE_STACKED", "0").lower()
-ENABLED = MODE in ("1", "true", "shared", "scales")
+ENABLED = MODE in ("true", "shared", "scales")
 SHARED_SCALES = MODE == "shared"
 STACKED_SCALES = MODE == "scales"
 

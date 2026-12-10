@@ -191,7 +191,7 @@ def install() -> None:
             return orig_run(self, batch_changed, logits_device, request_ids, pad_to, logits_requests)
         htorch.core.mark_step()
         self.input_batch.update_async_output_token_ids()
-        md = self._prepare_sampling(batch_changed, request_ids, pad_to, logits_requests)
+        md = self._prepare_sampling(batch_changed, request_ids, pad_to, logits_requests, self._async_spec_prev_num_slots())
         _stats["calls"] += 1
         if _eligible(self, md):
             _stats["dist"] += 1
@@ -199,38 +199,13 @@ def install() -> None:
         else:
             _stats["fallback"] += 1
             full = tensor_model_parallel_all_gather(logits_device)[..., :shard[2]]
-            out = self.sampler(logits=full, sampling_metadata=md)
-            # same token dtype as the shard-wise path, so that a step mixing both concatenates int32
+            if md.logprob_token_ids is not None:
+                out = self.eager_sampler(logits=full, sampling_metadata=md)
+            else:
+                out = self.sampler(logits=full, sampling_metadata=md)
             out = SamplerOutput(sampled_token_ids=out.sampled_token_ids.to(torch.int32),
                                 logprobs_tensors=out.logprobs_tensors)
         htorch.core.mark_step()
         if _stats["calls"] % 2000 == 0:
             logger.info("L4 dist sampling (K=%d): %s", K, _stats)
         return out, md
-
-    R._run_sampling = _run_sampling
-
-    def _full_logits(fn):
-
-        def wrapped(self, *args, **kwargs):
-            prev = _state["local_ok"]
-            _state["local_ok"] = False
-            try:
-                return fn(self, *args, **kwargs)
-            finally:
-                _state["local_ok"] = prev
-
-        return wrapped
-
-    orig_sample_tokens = R.sample_tokens
-    full_sample_tokens = _full_logits(orig_sample_tokens)
-
-    def sample_tokens(self, grammar_output):
-        if grammar_output is not None or getattr(self, "speculative_config", None):
-            return full_sample_tokens(self, grammar_output)
-        return orig_sample_tokens(self, grammar_output)
-
-    R.sample_tokens = sample_tokens
-    if hasattr(R, "_get_prompt_logprobs_dict"):
-        R._get_prompt_logprobs_dict = _full_logits(R._get_prompt_logprobs_dict)
-    logger.info("L4 dist sampling: %d candidates per rank (check=%s)", K, CHECK)

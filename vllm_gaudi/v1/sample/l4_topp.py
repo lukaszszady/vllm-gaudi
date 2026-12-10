@@ -55,7 +55,7 @@ def _make(orig):
 def install() -> None:
     if TOPK <= 0:
         return
-    import vllm.v1.sample.ops.topk_topp_sampler as mod
+    import vllm_gaudi.v1._vendored.sample.ops.topk_topp_sampler as mod
     if getattr(mod.apply_top_k_top_p, "_l4_topp", False):
         return
     new = _make(mod.apply_top_k_top_p)

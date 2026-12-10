@@ -4723,6 +4723,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         # CPU<>HPU sync *should not* happen here.
         block_list_device = async_h2d_copy(block_list, device=self.device)
+        if l4_chunk_same:
+            chunked_block_list_device = block_list_device
         block_usage_device = async_h2d_copy(block_usage, device=self.device)
         block_groups_device = async_h2d_copy(block_groups, device=self.device)
         if not h2d_staged:
