@@ -102,12 +102,47 @@ def matmul_shape(lhs, rhs):
     return result
 
 
+L4_PA_FUSED_MULT = os.environ.get("VLLM_L4_PA_FUSED_MULT", "0") == "1"
+L4_PA_STAGED = os.environ.get("VLLM_L4_PA_STAGED", "0") == "1"
+
+
+def _l4_pipelined_pa(attn, value, block_bias, block_groups, batch_size, matmul_av_op):
+    """Llama-4 POC: the fused flat PA softmax path with the rescale multiplied inside the adjustment kernel
+    (VLLM_L4_PA_FUSED_MULT=1, attn_fused_mult) and optionally the two-stage adjustment (VLLM_L4_PA_STAGED=1:
+    block_softmax_staged_sum_max, then block_softmax_adjustment(is_staged=True)). Same math as pipelined_pa, other
+    rounding: the product attn * rescale is formed in the kernel instead of after a bf16 rescale tensor."""
+    attn, block_max, block_sums = torch.ops.hpu.block_softmax(attn, block_bias, block_groups)
+    if attn.dtype == torch.float32:
+        attn = attn.to(value.dtype)
+    if L4_PA_STAGED:
+        group_max, group_sum = torch.ops.hpu.block_softmax_staged_sum_max(block_max, block_sums.to(block_max.dtype),
+                                                                          block_groups, batch_size)
+    attn = matmul_av_op(attn, value)
+    if L4_PA_STAGED:
+        return torch.ops.hpu.block_softmax_adjustment(group_max,
+                                                      group_sum,
+                                                      block_groups,
+                                                      batch_size,
+                                                      list(attn.shape),
+                                                      attn_fused_mult=attn,
+                                                      is_staged=True)
+    return torch.ops.hpu.block_softmax_adjustment(block_max,
+                                                  block_sums.to(block_max.dtype),
+                                                  block_groups,
+                                                  batch_size,
+                                                  list(attn.shape),
+                                                  attn_fused_mult=attn)
+
+
 def pipelined_pa(attn, value, block_bias, block_groups, block_mapping, sink, batch_size, matmul_av_op,
                  batch2block_matmul_op, block2batch_matmul_op):
     # When fp32_softmax is enabled attn is left in fp32 after Q@K
     # We can return to native dtype after we renormalize and calculate the adjustments
     if block_bias is not None and attn.dtype != block_bias.dtype:
         block_bias = block_bias.to(dtype=attn.dtype)
+    if (L4_PA_FUSED_MULT and sink is None and get_config().fused_block_softmax
+            and get_config().fused_block_softmax_adjustment and attn.dim() == 5):
+        return _l4_pipelined_pa(attn, value, block_bias, block_groups, batch_size, matmul_av_op)
     # TODO: w/a with 5D req as the block_softmax kernel does not support 4D attn tensor, which is used in e.g. Granite-3B
     if get_config().fused_block_softmax and get_config().fused_block_softmax_adjustment and attn.dim() == 5:
         attn, block_max, block_sums = torch.ops.hpu.block_softmax(attn, block_bias, block_groups)

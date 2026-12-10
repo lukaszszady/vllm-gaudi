@@ -123,6 +123,12 @@ def register_ops():
     import vllm_gaudi.ops.hpu_mm_encoder_attention  # noqa: F401
     import vllm_gaudi.ops.hpu_mm_input_norm  # noqa: F401
     import vllm_gaudi.ops.hpu_weights  # noqa: F401
+    from vllm_gaudi.v1.sample import l4_topp
+
+    l4_topp.install()
+    from vllm_gaudi.ops import l4_embed
+
+    l4_embed.install()
 
     # Conditionally register HPURowParallelLinear only when chunking is enabled
     from vllm_gaudi.ops.hpu_row_parallel_linear import register as register_row_parallel

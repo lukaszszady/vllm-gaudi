@@ -40,11 +40,20 @@ from vllm_gaudi.v1.worker.host_headroom import host_identity, host_memory_headro
 from vllm_gaudi.kimi_k3_gate import is_kimi_k3_vllm_config
 from vllm_gaudi.v1.worker.hpu_affinity import apply_affinity, bind_mode
 from vllm_gaudi.v1.worker.hpu_model_runner import (HPUModelRunner, _GDN_MAMBA_TYPES, _rebind_moe_expert_weights)
+from vllm_gaudi.v1.sample import l4_dist_sample
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_gaudi.extension.logger import logger as init_logger
 
 logger = init_logger()
+l4_dist_sample.install()
+
+# Llama4 POC: routing histogram of the MoE layers (VLLM_L4_ROUTE_HIST=1, buffers in ops/hpu_fused_moe.py). The
+# counts of the warmup graphs are dropped at the first served step; the totals are written every
+# VLLM_L4_ROUTE_HIST_EVERY steps to VLLM_L4_ROUTE_HIST_DIR/route_hist_rank<R>.json.
+_L4_ROUTE_HIST = os.environ.get("VLLM_L4_ROUTE_HIST", "0") == "1"
+_L4_ROUTE_HIST_EVERY = int(os.environ.get("VLLM_L4_ROUTE_HIST_EVERY", "512"))
+
 _QUANT_CONFIG_UNCHANGED = object()
 
 if TYPE_CHECKING:
@@ -821,6 +830,10 @@ class HPUWorker(WorkerBase):
     ) -> ModelRunnerOutput | None:
         if self.step_debug:
             self.step_debug(f'step={self.step}')
+        if _L4_ROUTE_HIST:
+        if _L4_ROUTE_HIST:
+            self._l4_route_hist_step()
+            self._l4_route_hist_step()
         if self.step_profiler and self.step == self.profile_steps[0]:
             self.step_profiler.start()
         with track_graph_compile('HPUWorker.execute_model') \
@@ -839,6 +852,34 @@ class HPUWorker(WorkerBase):
         # NOTE(Harish): removed "if self.rank == 0 else None" for KV_connector enabling with TP>1
         # referred to Gpu Model Runner, KV connector aggregation expects valid output from all ranks
         return output
+
+    def _l4_route_hist_step(self) -> None:
+        import json
+        from vllm_gaudi.ops.hpu_fused_moe import L4_ROUTE_HIST_BUFS
+        if self.step == 0:
+            for _, buf in L4_ROUTE_HIST_BUFS:
+                buf.zero_()
+        elif self.step % _L4_ROUTE_HIST_EVERY == 0:
+            out = os.path.join(os.environ.get("VLLM_L4_ROUTE_HIST_DIR", "."), f"route_hist_rank{self.rank}.json")
+            data = {"step": self.step, "rank": self.rank,
+                    "layers": [[name, buf.cpu().tolist()] for name, buf in L4_ROUTE_HIST_BUFS]}
+            with open(out + ".tmp", "w") as f:
+                json.dump(data, f)
+            os.replace(out + ".tmp", out)
+
+    def _l4_route_hist_step(self) -> None:
+        import json
+        from vllm_gaudi.ops.hpu_fused_moe import L4_ROUTE_HIST_BUFS
+        if self.step == 0:
+            for _, buf in L4_ROUTE_HIST_BUFS:
+                buf.zero_()
+        elif self.step % _L4_ROUTE_HIST_EVERY == 0:
+            out = os.path.join(os.environ.get("VLLM_L4_ROUTE_HIST_DIR", "."), f"route_hist_rank{self.rank}.json")
+            data = {"step": self.step, "rank": self.rank,
+                    "layers": [[name, buf.cpu().tolist()] for name, buf in L4_ROUTE_HIST_BUFS]}
+            with open(out + ".tmp", "w") as f:
+                json.dump(data, f)
+            os.replace(out + ".tmp", out)
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.model_runner.get_supported_tasks()  # type: ignore[union-attr]

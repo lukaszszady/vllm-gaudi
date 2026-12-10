@@ -403,9 +403,10 @@ class HabanaMemoryProfiler:
 def setup_profiler(warmup, active):
     schedule = torch.profiler.schedule(wait=0, warmup=warmup, active=active, repeat=1)
     activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.HPU]
+    # Llama4 POC: Python stack tracing slows the host of a traced server by ~40%; VLLM_L4_PROF_STACK=0 drops it.
     profiler = torch.profiler.profile(schedule=schedule,
                                       activities=activities,
                                       on_trace_ready=torch.profiler.tensorboard_trace_handler('.', use_gzip=True),
                                       record_shapes=False,
-                                      with_stack=True)
+                                      with_stack=os.environ.get("VLLM_L4_PROF_STACK", "1") == "1")
     return profiler
