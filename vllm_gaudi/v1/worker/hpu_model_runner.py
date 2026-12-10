@@ -1411,7 +1411,7 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
         'has_initial_states_p', 'last_chunk_indices_p', 'load_indices_tensor', 'store_indices_tensor',
         'query_start_loc', 'query_start_loc_p', 'padding_mask_flat', 'blocks_caching_range',
         'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids', 'indexer_block_index',
-        'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets', 'ctx_padding_mask', 'prompt_mask'
+        'mamba_spec_load_indices', 'mamba_spec_store_indices', 'mamba_spec_conv_offsets'
     ])
     return attention_metadata
 
@@ -3603,6 +3603,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                       slot_mapping,
                                       batch_size,
                                       block_size=None,
+                                      block_lower=None,
                                       force_non_contiguous=False,
                                       with_block_ends=False):
         """Build paged attention buffers for decode.
@@ -3623,9 +3624,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         block_usage = [[block_size] * (len(bt) - 1) + [lbu] for bt, lbu in zip(block_tables, last_block_usage) if bt]
         block_ends = [[(len(bt) - 1 - b) * block_size + lbu for b in range(len(bt))]
                       for bt, lbu in zip(block_tables, last_block_usage) if bt] if with_block_ends else []
+
+        block_lower_list = []
+        if block_lower is not None:
+            block_lower_list = [[lb] + [0] * (len(bt) - 1) for bt, lb in zip(block_tables, block_lower) if bt]
+
         block_list = flatten(block_tables)
         block_groups = flatten(block_groups)
         block_usage = flatten(block_usage)
+        if block_lower is not None:
+            block_lower_flat = flatten(block_lower_list)
+            assert len(block_list) == len(block_lower_flat)
+
         assert len(block_list) == len(block_groups)
         assert len(block_list) == len(block_usage)
 
@@ -3640,15 +3650,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                           actual_blocks_needed)[2]
             block_bucket_size += self.get_dp_padding(block_bucket_size)
             block_bucket_size = max(block_bucket_size, actual_blocks_needed)
-            # After a model stash-restore the KV cache may be reinitialized with
-            # fewer blocks than the bucket table was built for.  Cap so that
-            # block_bucket_size never exceeds the allocated KV cache size
-            # (PAD_BLOCK_ID + 1 = total_blocks including the pad block), which
-            # keeps narrow()/shape checks in flat_pa valid and prevents OOB reads.
             kv_total_blocks = self._PAD_BLOCK_ID + 1
             if block_bucket_size > kv_total_blocks:
-                # Fail fast if actual requests need more blocks than are
-                # allocated.
                 if actual_blocks_needed > kv_total_blocks:
                     raise RuntimeError(f"actual_blocks_needed ({actual_blocks_needed}) "
                                        f"exceeds total KV blocks ({kv_total_blocks}). "
@@ -3682,13 +3685,21 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         block_list = padding_fn(block_list, self._PAD_BLOCK_ID)
         block_groups = padding_fn(block_groups, -1)
         block_usage = padding_fn(block_usage, 1)
+        if block_lower is not None:
+            block_lower_flat = padding_fn(block_lower_flat, 0)
 
         block_list = torch.tensor(block_list, dtype=torch.long, device='cpu')
         block_groups = torch.tensor(block_groups, dtype=torch.long, device='cpu')
         block_usage = torch.tensor(block_usage, dtype=self.model_config.dtype, device='cpu')
+        if block_lower is not None:
+            block_lower_flat = torch.tensor(block_lower_flat, dtype=torch.long, device='cpu')
         if with_block_ends:
             block_ends = torch.tensor(padding_fn(flatten(block_ends), 1), dtype=torch.int32, device='cpu')
+            if block_lower is not None:
+                return block_list, block_groups, block_usage, block_ends, block_lower_flat
             return block_list, block_groups, block_usage, block_ends
+        if block_lower is not None:
+            return block_list, block_groups, block_usage, block_lower_flat
         return block_list, block_groups, block_usage
 
     def _align_and_pad_mrope_positions(self, req_ids: list[str], context_lens: list[int], query_lens: list[int],
@@ -4532,23 +4543,21 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                                   block_list.shape[0], index_width)
 
         if self.interleaved_sliding_window:
-            sliding_block_size = (self.sliding_window // decode_block_size)
-
-            # Adjust sliding block size for specific model types
-            model_type = self._get_model_type()
-            if model_type is not None and model_type in ["gpt_oss"]:
-                sliding_block_size += 1
-
-            window_block_tables = [block_table[-sliding_block_size:] for block_table in block_tables_list]
-            # Sliding window blocks have scattered IDs (not identity layout),
-            # so force non-contiguous mode to use gather-by-id fetch
-            window_block_list, window_block_groups, window_block_usage = \
+            sliding_block_size = (self.sliding_window + decode_block_size - 1) // decode_block_size + 1
+            positions_list = padded_index.view(-1).tolist()
+            window_lower = []
+            for bt, pos in zip(block_tables_list, positions_list):
+                wbt = bt[-sliding_block_size:]
+                lower = max(0, pos + 1 - self.sliding_window) - (len(bt) - len(wbt)) * decode_block_size
+                window_lower.append(max(0, lower))
+            window_block_list, window_block_groups, window_block_usage, window_block_lower = \
                 self.get_habana_paged_attn_buffers(
-                    window_block_tables, slot_mapping.tolist(),
+                    [bt[-sliding_block_size:] for bt in block_tables_list],
+                    slot_mapping.tolist(),
                     padded_batch_size * num_tokens,
                     block_size=decode_block_size,
+                    block_lower=window_lower,
                     force_non_contiguous=True)
-
         if self.model_has_chunked_attention:
             chunk_size_in_blocks = (self.model.model.config.text_config.attention_chunk_size // decode_block_size)
             seq_lens_block = [len(block_table) for block_table in block_tables_list]
@@ -8145,10 +8154,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if initialize_only:
             return
 
-        if any(isinstance(lc.spec, MambaSpec) for lc in self.get_kv_cache_layer_configs().values()):
-            # dummy preparation is not working for hybrid models
-            return
-
         # Skip profile run on decode instances
         if (self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.is_kv_consumer):
             return
@@ -9375,7 +9380,7 @@ class HPUAttentionMetadataProcessor:
                 self.slice_thld = 8192
 
     def _set_attn_bias(self, attn_metadata: HPUAttentionMetadataV1, batch_size: int, seq_len: int, device: torch.device,
-                           dtype: torch.dtype) -> HPUAttentionMetadataV1:
+                       dtype: torch.dtype) -> HPUAttentionMetadataV1:
         """
         Set attention bias for prompt phase.
 
@@ -9409,45 +9414,19 @@ class HPUAttentionMetadataProcessor:
         max_context_len = (block_list.size(-1) // batch_size if block_list is not None else 0)
         block_size = getattr(prefill_metadata, "block_size", self.block_size)
         max_context_len = max_context_len * block_size
-        # [B, 1, 1, ctx]; broadcast in masked_fill_
-        past_small = torch.arange(0, max_context_len, dtype=torch.int32, device=device)
-        past_small = (past_small.view(1, -1).expand(batch_size,
-                                                    -1).ge(context_lens_t.view(-1, 1)).view(batch_size, 1, 1, -1))
+        past_mask = torch.arange(0, max_context_len, dtype=torch.int32, device=device)
+        past_mask = (past_mask.view(1, -1).expand(batch_size, -1).ge(context_lens_t.view(-1, 1)).view(
+            batch_size, 1, -1).expand(batch_size, seq_len, -1).view(batch_size, 1, seq_len, -1))
 
         len_mask = (torch.arange(0, seq_len, device=device, dtype=torch.int32).view(1, seq_len).ge(
             seq_lens_t.unsqueeze(-1)).view(batch_size, 1, 1, seq_len))
         causal_mask = torch.triu(torch.ones((batch_size, 1, seq_len, seq_len), device=device, dtype=torch.bool),
                                  diagonal=1)
-        mask_small = causal_mask.logical_or(len_mask)
-
-        # If using FusedSDPA prompt path and we have context, provide the split-path components.
-        # For sliding window layers (e.g. Gemma4), we MUST still build the dense bias because the 
-        # split logic in HPUAttentionImpl is gated by 'not self.sliding_window'.
-        if self.prefill_use_fusedsdpa and max_context_len > 0:
-            ctx_padding_mask = torch.zeros((batch_size, 1, 1, max_context_len), dtype=dtype, device=device)
-            ctx_padding_mask.masked_fill_(past_small, -math.inf)
-            
-            prompt_mask = torch.zeros((batch_size, 1, seq_len, seq_len), dtype=dtype, device=device)
-            prompt_mask.masked_fill_(mask_small, -math.inf)
-            
-            # We still build the dense bias for the metadata, but the HPUAttentionImpl 
-            # will skip using it for global layers if the split path is enabled.
-            attn_bias = torch.zeros((batch_size, 1, seq_len, max_context_len + seq_len), dtype=dtype, device=device)
-            attn_bias[..., :max_context_len].masked_fill_(past_small, -math.inf)
-            attn_bias[..., max_context_len:].masked_fill_(mask_small, -math.inf)
-            
-            attn_metadata = custom_tuple_replace(prefill_metadata, "TrimmedAttentionMetadata", 
-                                                 attn_bias=attn_bias, 
-                                                 ctx_padding_mask=ctx_padding_mask, 
-                                                 prompt_mask=prompt_mask)
-            return attn_metadata
-
-        attn_bias = torch.zeros((batch_size, 1, seq_len, max_context_len + seq_len), dtype=dtype, device=device)
-        attn_bias[..., :max_context_len].masked_fill_(past_small, -math.inf)
-        attn_bias[..., max_context_len:].masked_fill_(mask_small, -math.inf)
+        mask = causal_mask.logical_or(len_mask)
+        mask = torch.concat((past_mask, mask), dim=-1)
+        attn_bias = (torch.zeros_like(mask, dtype=dtype).masked_fill_(mask, -math.inf))
         attn_metadata = custom_tuple_replace(prefill_metadata, "TrimmedAttentionMetadata", attn_bias=attn_bias)
         return attn_metadata
-
 
     def _mm_bidirectional_block(self, image_seg_ids: torch.Tensor, batch_size: int, seq_len: int, window_size: int,
                                 shift: int, device: torch.device) -> torch.Tensor:
@@ -9520,14 +9499,14 @@ class HPUAttentionMetadataProcessor:
                 frame_base = torch.clamp(round_up_ctx - max_context_len, min=0)
                 context_lens_trimmed = context_lens_t - frame_base
                 invalid_lens_t = (context_lens_trimmed.view(-1, 1) - window_size +
-                                  torch.arange(seq_len, device=device).view(1, -1) - 1)
+                                  torch.arange(seq_len, device=device).view(1, -1))
                 past_indices = torch.arange(max_context_len, device=device).view(1, 1, -1)
                 past_mask = ((past_indices > invalid_lens_t.unsqueeze(-1)) &
                              (past_indices < context_lens_trimmed.view(-1, 1, 1))).unsqueeze(1)
             else:
                 # Full block list: use absolute coordinate frame with window lower bound
                 invalid_lens_t = (context_lens_t.view(-1, 1) - window_size +
-                                  torch.arange(seq_len, device=device).view(1, -1) - 1)
+                                  torch.arange(seq_len, device=device).view(1, -1))
                 past_indices = torch.arange(max_context_len, device=device).view(1, 1, -1)
                 past_mask = ((past_indices > invalid_lens_t.unsqueeze(-1)) &
                              (past_indices < context_lens_t.view(-1, 1, 1))).unsqueeze(1)
@@ -9553,13 +9532,9 @@ class HPUAttentionMetadataProcessor:
             #     seq_lens_t.unsqueeze(-1)).view(batch_size, 1, 1, seq_len))
             # causal_mask = causal_mask.logical_and(len_mask)
 
-            # fill preallocated bias slice-wise
-            attn_bias = torch.full((batch_size, 1, seq_len, max_context_len + seq_len),
-                                   fill_value=float('-inf'),
-                                   dtype=dtype,
-                                   device=device)
-            attn_bias[..., :max_context_len].masked_fill_(past_mask, 0.0)
-            attn_bias[..., max_context_len:].masked_fill_(causal_mask, 0.0)
+            mask = torch.concat((past_mask, causal_mask), dim=-1)
+            attn_bias = torch.where(mask, torch.tensor(0.0, dtype=dtype, device=device),
+                                    torch.tensor(float('-inf'), dtype=dtype, device=device))
         elif image_seg_ids is None:
             # CAUSAL MASK without removing padding (CAUSAL+sliding window)
             # removing padding cause accuracy issue for images input

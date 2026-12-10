@@ -84,6 +84,7 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
     window_block_list: Optional[torch.Tensor] = None
     image_seg_ids: Optional[torch.Tensor] = None
     indexer_block_index: Optional[torch.Tensor] = None
+    window_block_lower: Optional[torch.Tensor] = None
 
     def seq_len(self):
         return self.slot_mapping.size(-1)
@@ -150,6 +151,7 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                              window_block_list,
                              window_block_usage,
                              window_block_groups,
+                             window_block_lower,
                              chunked_block_list,
                              chunked_block_usage,
                              chunked_block_groups,
@@ -187,4 +189,5 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                    indexer_block_index=indexer_block_index,
                    mamba_spec_load_indices=mamba_spec_load_indices,
                    mamba_spec_store_indices=mamba_spec_store_indices,
+                   window_block_lower=window_block_lower,
                    mamba_spec_conv_offsets=mamba_spec_conv_offsets)
