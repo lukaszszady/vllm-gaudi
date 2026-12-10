@@ -50,4 +50,5 @@ def maybe_report(model):
     arr = ctypes.c_uint64 * n
     fn.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
     fn(arr(*begins), arr(*ends), n)
-    logger.info("L4_READONLY: %d storages, %.1f GiB reported as read-only (%d without a valid storage)", n, total / 2**30, skipped)
+    logger.info("L4_READONLY: %d storages, %.1f GiB reported as read-only (%d without a valid storage)",
+                  n, total / 2**30, skipped)

@@ -1379,8 +1379,14 @@ def _mark_unbacked_dim0(tensor: torch.Tensor):
 
 
 def _maybe_wrap_in_hpu_graph(*args, **kwargs):
-    return htorch.hpu.wrap_in_hpu_graph(HpuModelAdapter(
-        *args, **kwargs), disable_tensor_cache=True) if htorch.utils.internal.is_lazy() else HpuModelAdapter(
+    if os.environ.get("VLLM_L4_HPUGRAPH_ASYNC", "0") == "1":
+        return htorch.hpu.wrap_in_hpu_graph(
+            HpuModelAdapter(*args, **kwargs),
+            disable_tensor_cache=True,
+            asynchronous=True) if htorch.utils.internal.is_lazy() else HpuModelAdapter(
+                *args, **kwargs)
+    return htorch.hpu.wrap_in_hpu_graph(
+        HpuModelAdapter(*args, **kwargs), disable_tensor_cache=True) if htorch.utils.internal.is_lazy() else HpuModelAdapter(
             *args, **kwargs)
 
 
@@ -4706,6 +4712,25 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             mamba_spec_load_indices = mamba_spec_store_indices = mamba_spec_conv_offsets = None
 
         # CPU<>HPU sync *should not* happen here.
+        l4_chunk_same = False
+        if self.model_has_chunked_attention:
+            chunk_size_in_blocks = (self.model.model.config.text_config.attention_chunk_size // decode_block_size)
+            seq_lens_block = [len(block_table) for block_table in block_tables_list]
+            num_seq_chunks = [math.ceil(sl / chunk_size_in_blocks) - 1 for sl in seq_lens_block]
+            l4_chunk_same = os.environ.get("VLLM_L4_CHUNK_REUSE", "0") == "1" and not any(num_seq_chunks)
+            if l4_chunk_same:
+                chunked_block_list, chunked_block_groups, chunked_block_usage = block_list, block_groups, block_usage
+            else:
+                block_tables_chunk = [
+                    block_table[num_seq_chunks[i] * chunk_size_in_blocks:]
+                    for i, block_table in enumerate(block_tables_list)
+                ]
+                chunked_block_list, chunked_block_groups, chunked_block_usage = (
+                    self.get_habana_paged_attn_buffers(
+                        block_tables_chunk, slot_mapping.tolist(),
+                        padded_batch_size * num_tokens,
+                        block_size=decode_block_size)
+                )
         block_list_device = async_h2d_copy(block_list, device=self.device)
         block_usage_device = async_h2d_copy(block_usage, device=self.device)
         block_groups_device = async_h2d_copy(block_groups, device=self.device)
@@ -4728,12 +4753,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                    device=self.device) if self.interleaved_sliding_window else None
         window_block_groups_device = async_h2d_copy(window_block_groups,
                                                     device=self.device) if self.interleaved_sliding_window else None
-        chunked_block_list_device = async_h2d_copy(chunked_block_list,
-                                                   device=self.device) if self.model_has_chunked_attention else None
-        chunked_block_usage_device = async_h2d_copy(chunked_block_usage,
-                                                    device=self.device) if self.model_has_chunked_attention else None
-        chunked_block_groups_device = async_h2d_copy(chunked_block_groups,
-                                                     device=self.device) if self.model_has_chunked_attention else None
+        if l4_chunk_same:
+            chunked_block_list_device = block_list_device
+            chunked_block_usage_device = block_usage_device
+            chunked_block_groups_device = block_groups_device
+        else:
+            chunked_block_list_device = async_h2d_copy(chunked_block_list,
+                                                       device=self.device) if self.model_has_chunked_attention else None
+            chunked_block_usage_device = async_h2d_copy(chunked_block_usage,
+                                                        device=self.device) if self.model_has_chunked_attention else None
+            chunked_block_groups_device = async_h2d_copy(chunked_block_groups,
+                                                         device=self.device) if self.model_has_chunked_attention else None
 
         if not sync_packed:
             token_ids_device = async_h2d_copy(token_ids, device=self.device)
@@ -5621,6 +5651,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         warmup_mode: bool = False,
     ) -> ModelRunnerOutput | None:
 
+        if os.environ.get("VLLM_L4_PIN", "0") == "1" and not warmup_mode:
+            from vllm_gaudi.extension import l4_pin
+            l4_pin.maybe_pin(get_tensor_model_parallel_rank())
+        if os.environ.get("VLLM_L4_READONLY", "0") == "1" and not warmup_mode:
+            from vllm_gaudi.extension import l4_readonly as l4ro
+            l4ro.maybe_report(self.model)
         self.run_defragmenter(scheduler_output, warmup_mode)
 
         batch_changed = self._update_states(scheduler_output)
@@ -6581,6 +6617,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     _dedup_moe_op_weights(self.model)
                     htorch.core.mark_step()
                 if not disable_mark_scales_as_const:
+                    # Llama-4 POC, FP8 (VLLM_L4_FP8_MOE_STACKED): MoE ops with a handful of graph inputs
+                    from vllm_gaudi.ops import l4_fp8_moe
+                    if l4_fp8_moe.ENABLED and config.quantize and not is_fake_hpu():
+                        l4_fp8_moe.install(self.model)
+                        if l4_fp8_moe.STACKED_SCALES and not disable_mark_scales_as_const:
+                            htcore.hpu_initialize(self.model, mark_only_scales_as_const=True)
+                        htorch.core.mark_step()
                     htcore.hpu_initialize(self.model, mark_only_scales_as_const=True)
                 if config.quantize and gaudi_envs.VLLM_HPU_MOE_STACKED_WEIGHTS and not is_fake_hpu():
                     from vllm_gaudi.ops.fp8_stacked_moe import install as _install_stacked_moe
