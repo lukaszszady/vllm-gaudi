@@ -3605,7 +3605,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                       batch_size,
                                       block_size=None,
                                       force_non_contiguous=False,
-                                      with_block_ends=False):
+                                      with_block_ends=False,
+                                      block_lower=None):
         """Build paged attention buffers for decode.
 
         Args:
@@ -3627,6 +3628,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         block_list = flatten(block_tables)
         block_groups = flatten(block_groups)
         block_usage = flatten(block_usage)
+        block_lower = flatten(block_lower) if block_lower is not None else None
         assert len(block_list) == len(block_groups)
         assert len(block_list) == len(block_usage)
 
@@ -3689,7 +3691,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         block_usage = torch.tensor(block_usage, dtype=self.model_config.dtype, device='cpu')
         if with_block_ends:
             block_ends = torch.tensor(padding_fn(flatten(block_ends), 1), dtype=torch.int32, device='cpu')
-            return block_list, block_groups, block_usage, block_ends
+            return block_list, block_groups, block_usage, block_lower, block_ends
         return block_list, block_groups, block_usage
 
     def _align_and_pad_mrope_positions(self, req_ids: list[str], context_lens: list[int], query_lens: list[int],
@@ -4541,6 +4543,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             pass  # sliding_block_size += 1
 
             window_block_tables = [block_table[-sliding_block_size:] for block_table in block_tables_list]
+            window_block_lower = []
+            for bt, slot in zip(block_tables_list, slot_mapping.tolist()):
+                L = slot + 1
+                first = max(0, L - self.sliding_window)
+                nb = len(bt)
+                first_block_idx = max(0, nb - sliding_block_size)
+                actual_lower = max(0, first - first_block_idx * self.attn_block_size)
+                row = [0] * sliding_block_size
+                row[0] = actual_lower
+                window_block_lower.append(row)
+
             # Sliding window blocks have scattered IDs (not identity layout),
             # so force non-contiguous mode to use gather-by-id fetch
             window_block_list, window_block_groups, window_block_usage = \
@@ -4548,7 +4561,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     window_block_tables, slot_mapping.tolist(),
                     padded_batch_size * num_tokens,
                     block_size=decode_block_size,
-                    force_non_contiguous=True)
+                    force_non_contiguous=True,
+                                    block_lower=window_block_lower)
 
         if self.model_has_chunked_attention:
             chunk_size_in_blocks = (self.model.model.config.text_config.attention_chunk_size // decode_block_size)
@@ -7344,7 +7358,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # on len(block_list) not max(block_list)+1, so we need enough blocks
                 # per sequence to match runtime window sizes.
                 if self.interleaved_sliding_window:
-                    sw_blocks = self.sliding_window // decode_block_size + 1
+                    sw_blocks = (self.sliding_window + decode_block_size - 1) // decode_block_size + 1
                     min_tokens_per_seq = sw_blocks * decode_block_size
                 else:
                     min_tokens_per_seq = decode_block_size
@@ -9682,7 +9696,11 @@ class HPUAttentionMetadataProcessor:
 
         block_size = getattr(metadata, "block_size", self.block_size)
         mask = torch.arange(0, block_size, device=device, dtype=torch.int32).unsqueeze(0)
-        mask = mask >= block_usage.unsqueeze(-1)
+        if is_window_block:
+            block_lower = metadata.window_block_lower
+            mask = (mask >= block_usage.unsqueeze(-1)) | (mask < block_lower.unsqueeze(-1))
+        else:
+            mask = mask >= block_usage.unsqueeze(-1)
         attn_bias = (torch.zeros_like(mask, dtype=dtype).masked_fill_(mask, -math.inf))
 
         if not is_fake_hpu():

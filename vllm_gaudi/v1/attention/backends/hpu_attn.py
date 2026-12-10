@@ -82,6 +82,8 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
     mamba_spec_store_indices: Optional[torch.Tensor] = None
     mamba_spec_conv_offsets: Optional[torch.Tensor] = None
     window_block_list: Optional[torch.Tensor] = None
+    window_block_lower: Optional[torch.Tensor] = None
+    window_block_lower: Optional[torch.Tensor] = None
     image_seg_ids: Optional[torch.Tensor] = None
     indexer_block_index: Optional[torch.Tensor] = None
 
