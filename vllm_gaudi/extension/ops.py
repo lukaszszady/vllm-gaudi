@@ -520,11 +520,35 @@ def _fsdpa_prompt_attention(query: torch.Tensor,
     return attn_weights
 
 
+def _sliced_prompt_attention(**args):
+    from vllm_gaudi.extension.utils import SlicedFusedSDPA
+    if not hasattr(_sliced_prompt_attention, '_instance'):
+        _sliced_prompt_attention._instance = SlicedFusedSDPA()
+    
+    q = args['query']
+    k = args['key']
+    v = args['value']
+    mask = args['compact_mask']
+    dp = args.get('dropout_p', 0.0)
+    sc = args.get('scale', 1.0)
+    sm = args.get('softmax_mode', 'fast')
+    
+    def chunk_kernel(q_c, k_c, v_c, mask_c, dp_c, sc_c, is_c, sm_c):
+        res = torch.ops.hpu.sdpa_recomp_fwd(q_c, k_c, v_c, mask_c, dp_c, sc_c, is_c, True, sm_c, None, 'right')
+        return res[0], res[1], res[2]
+    
+    return _sliced_prompt_attention._instance._chunked_attention(
+        q, k, v, mask, dp, sc, sm, chunk_kernel
+    )
+
 def prompt_attention(
     impl: str,
     **args,
 ) -> torch.Tensor:
     _get_context(args)
+    if 'compact_mask' in args and args['compact_mask'] is not None:
+        return _sliced_prompt_attention(**args)
+    
     impl_mapping = {
         'naive_impl': _naive_prompt_attention,
         'fsdpa_impl': _fsdpa_prompt_attention,

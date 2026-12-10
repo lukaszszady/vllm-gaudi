@@ -84,6 +84,7 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
     window_block_list: Optional[torch.Tensor] = None
     image_seg_ids: Optional[torch.Tensor] = None
     indexer_block_index: Optional[torch.Tensor] = None
+    compact_mask: Optional[torch.Tensor] = None
 
     def seq_len(self):
         return self.slot_mapping.size(-1)

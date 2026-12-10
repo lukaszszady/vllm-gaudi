@@ -286,7 +286,7 @@ class SlicedFusedSDPABase(torch.nn.Module):
 
         Args:
             q, k, v: Query, key, value tensors (after GQA reshape if needed).
-            attn_mask: Attention mask tensor.
+            attn_mask: Attention mask tensor. If [B, 1, 1, ctx], it is a compact padding mask.
             dropout_p: Dropout probability.
             scale: Attention scale factor.
             softmax_mode: Softmax mode string.
@@ -300,10 +300,14 @@ class SlicedFusedSDPABase(torch.nn.Module):
         q_len = q.shape[-2]
         kv_len = k.shape[-2]
         prefix_len = kv_len - q_len
+        batch_size = q.shape[0]
+
+        is_compact = (attn_mask is not None and attn_mask.dim() == 4 and 
+                      attn_mask.shape[2] == 1 and attn_mask.shape[1] == 1)
 
         chunk_outputs = []
-        num_q_chunks = math.ceil(q_len / self.chunk_size)
-        num_prefix_chunks = math.ceil(prefix_len / self.chunk_size)
+        num_q_chunks = __import__('math').ceil(q_len / self.chunk_size)
+        num_prefix_chunks = __import__('math').ceil(prefix_len / self.chunk_size)
         for q_chunk_idx in range(num_q_chunks):
             q_start = q_len - (q_chunk_idx + 1) * self.chunk_size
             q_start = max(q_start, 0)
@@ -320,26 +324,24 @@ class SlicedFusedSDPABase(torch.nn.Module):
                 kv_start = prefix_len + q_end - (kv_chunk_idx + 1) * self.chunk_size
                 kv_start = max(kv_start, prefix_len)
                 kv_end = prefix_len + q_end - kv_chunk_idx * self.chunk_size
-                kv_chunk_size = kv_end - kv_start
                 k_chunk = k[..., kv_start:kv_end, :].contiguous()
                 v_chunk = v[..., kv_start:kv_end, :].contiguous()
 
-                # Always pass explicit mask for the diagonal chunk (kv_chunk_idx==0)
-                # to ensure numerical consistency. The kernel's is_causal=True path
-                # uses a different internal algorithm that can diverge from the
-                # explicit mask path even when both encode the same triangular pattern.
-                # For non-diagonal chunks within the padded region, also pass mask.
-                mask_chunk = (attn_mask[..., q_start:q_end, kv_start:kv_end].contiguous()
-                              if kv_chunk_idx == 0 or kv_chunk_idx < self.num_padded_query_chunks else None)
+                if is_compact:
+                    q_idx_range = torch.arange(q_start, q_end, device=q.device).view(1, -1, 1)
+                    kv_idx_range = torch.arange(kv_start, kv_end, device=q.device).view(1, 1, -1)
+                    causal_mask = (prefix_len + q_idx_range) < kv_idx_range
+                    mask_chunk = attn_mask[..., 0, 0, kv_start:kv_end].view(batch_size, 1, 1, -1).expand(-1, -1, q_chunk_size, -1) | causal_mask
+                    mask_chunk = mask_chunk.contiguous()
+                else:
+                    mask_chunk = (attn_mask[..., q_start:q_end, kv_start:kv_end].contiguous()
+                                  if kv_chunk_idx == 0 or kv_chunk_idx < self.num_padded_query_chunks else None)
 
                 self.maybe_break_graph()
-
                 chunk_out, chunk_m, chunk_linv = chunk_kernel_fn(q_chunk, k_chunk, v_chunk, mask_chunk, dropout_p,
                                                                  scale, False, softmax_mode)
-
-                last_out, last_m, last_linv = self._merge_chunk(last_out, last_m, last_linv, chunk_out, chunk_m,
+                last_out, last_m, last_linv = self._merge_chunk(last_out, last_m, last_linv, chunk_out, chunk_m, 
                                                                 chunk_linv)
-
                 self.maybe_break_graph()
 
             # the context part
@@ -349,19 +351,18 @@ class SlicedFusedSDPABase(torch.nn.Module):
                 kv_end = prefix_len - kv_chunk_idx * self.chunk_size
                 k_chunk = k[..., kv_start:kv_end, :].contiguous()
                 v_chunk = v[..., kv_start:kv_end, :].contiguous()
-                # use mask only for the chunks that may have padding
-                mask_chunk = (attn_mask[..., q_start:q_end, kv_start:kv_end].contiguous()
-                              if kv_chunk_idx < self.num_padded_ctx_chunks else None)
+                if is_compact:
+                    mask_chunk = attn_mask[..., 0, 0, kv_start:kv_end].view(batch_size, 1, 1, -1).expand(-1, -1, q_chunk_size, -1).contiguous()
+                else:
+                    mask_chunk = (attn_mask[..., q_start:q_end, kv_start:kv_end].contiguous()
+                                  if kv_chunk_idx < self.num_padded_ctx_chunks else None)
 
                 self.maybe_break_graph()
-
                 chunk_out, chunk_m, chunk_linv = chunk_kernel_fn(q_chunk, k_chunk, v_chunk, mask_chunk, dropout_p,
                                                                  scale, False, softmax_mode)
-
                 assert not (last_out is None or last_m is None or last_linv is None)
-                last_out, last_m, last_linv = self._merge_chunk(last_out, last_m, last_linv, chunk_out, chunk_m,
+                last_out, last_m, last_linv = self._merge_chunk(last_out, last_m, last_linv, chunk_out, chunk_m, 
                                                                 chunk_linv)
-
                 self.maybe_break_graph()
             chunk_outputs.append(last_out)
         chunk_outputs = list(reversed(chunk_outputs))
